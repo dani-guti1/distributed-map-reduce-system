@@ -262,7 +262,7 @@ void connection_handler(int s){
             // ************* MANDO DIRECTAMENTE AL PIPE EL BLOQUE DEL FICHERO DE ENTRADA
             bytes_sended = sendfile(pipefd[1], fd_fich_entrada, &offset, bytes_left);
             // en caso de volver al bucle, el offset se actuliza en tiempo real en cada llamada a sendfile()
-            if(bytes_sended <= 0) perror("error en el sendfile() mandando el Bloque del Fichero por el Pipe"); break;
+            if(bytes_sended <= 0) { perror("error en el sendfile() mandando el Bloque del Fichero por el Pipe"); break; }
 
             bytes_left = bytes_left - bytes_sended;
         }
