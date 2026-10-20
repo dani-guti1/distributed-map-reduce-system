@@ -345,7 +345,7 @@ int main(int argc, char *argv[]) {
         }
 
         // ************* SELECT INDICA QUE HAY num_descriptores DESCRIPTORES ABIERTOS
-        for(int i=0; num_descriptores!=0; i++){
+        for(int i=0; num_descriptores!=0 && tareas_left > 0; i++){
             if(FD_ISSET(i, &copia_descript_sockets)){
                 num_descriptores--;
                 res = recv(i, &resp_trabaj, sizeof(char), MSG_WAITALL);
