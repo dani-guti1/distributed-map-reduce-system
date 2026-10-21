@@ -10,6 +10,118 @@
 #include <string.h>
 #include <netdb.h>
 #include <sys/uio.h>
+#include <dirent.h>
+#include <limits.h>
+
+// ************* REPRESENTO CADA FICHERO DE ENTRADA Y SUS BLOQUES
+typedef struct input_entry {
+    // La ruta permite abrir el fichero; los bloques indican cuántas tareas aporta.
+    char *path;
+    int blocks;
+} input_entry;
+// ********************************************************************
+
+
+// ************************ LIBERO LA LISTA DE FICHEROS DE ENTRADA
+static void free_inputs(input_entry *files, size_t count) {
+    // Cada ruta tiene su propia reserva de memoria.
+    for (size_t i = 0; i < count; i++) free(files[i].path);
+    free(files);
+}
+// ******************************************************************************************
+
+
+// ********************************************************************
+// ************* INCORPORO UN FICHERO A LA LISTA DE ENTRADA
+static int add_input(input_entry **files, size_t *count, int *total,
+                     const char *path, off_t size, int blocksize) {
+    // Los ficheros vacíos no generan tareas.
+    if (size == 0) return 0;
+    // Redondeo hacia arriba para incluir el último bloque incompleto.
+    off_t blocks = size / blocksize + (size % blocksize != 0);
+    // Compruebo que el total siga siendo representable como int.
+    if (blocks > INT_MAX - *total) {
+        fprintf(stderr, "demasiados bloques de entrada\n");
+        return -1;
+    }
+    // Conservo una copia de la ruta: el llamador puede liberar la original.
+    char *copy = strdup(path);
+    if (!copy) return -1;
+    // Amplío la lista; si falla, libero únicamente la copia recién creada.
+    input_entry *grown = realloc(*files, (*count + 1) * sizeof(**files));
+    if (!grown) { free(copy); return -1; }
+    // Registro el fichero y actualizo el número de ficheros y de tareas.
+    *files = grown;
+    grown[*count].path = copy;
+    grown[*count].blocks = (int) blocks;
+    (*count)++;
+    *total += (int) blocks;
+    return 0;
+}
+// ************* HASTA AQUI LA INCORPORACION DEL FICHERO
+// ********************************************************************
+
+
+// ************************ TRADUZCO UNA TAREA GLOBAL A FICHERO Y BLOQUE LOCAL
+static const char *task_input(const input_entry *files, int task, int *block) {
+    size_t i = 0;
+    // Descuento los bloques de los ficheros anteriores hasta localizar la tarea.
+    while (task >= files[i].blocks) task -= files[i++].blocks;
+    // El resto es el bloque dentro del fichero: la numeración vuelve a cero.
+    *block = task;
+    return files[i].path;
+}
+// ******************************************************************************************
+
+
+// *************************************************************************************
+// ********************* RECOJO LOS FICHEROS QUE GENERARAN TAREAS **********************
+// *************************************************************************************
+static int collect_inputs(const char *path, int is_directory, int blocksize,
+                          input_entry **files, size_t *count, int *total) {
+    struct stat st;
+    // Si la entrada es un fichero, lo incorporo directamente.
+    if (!is_directory) {
+        if (stat(path, &st) < 0) return -1;
+        return add_input(files, count, total, path, st.st_size, blocksize);
+    }
+    // Si es un directorio, abro su listado sin recorrer subdirectorios.
+    DIR *dir = opendir(path);
+    if (!dir) { perror("opendir entrada"); return -1; }
+    struct dirent *entry;
+    int result = 0;
+    while ((entry = readdir(dir)) != NULL) {
+        // Descarto las referencias al propio directorio y a su padre.
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        // Construyo directorio/nombre, reservando también '/' y el terminador nulo.
+        size_t length = strlen(path) + strlen(entry->d_name) + 2;
+        char *full_path = malloc(length);
+        if (!full_path) { result = -1; break; }
+        snprintf(full_path, length, "%s/%s", path, entry->d_name);
+        // Consulto el tipo y tamaño antes de decidir si genera tareas.
+        if (stat(full_path, &st) < 0) {
+            perror("stat entrada");
+            result = -1;
+        } else if (S_ISREG(st.st_mode) && st.st_size > 0) {
+            // Solo incorporo ficheros regulares no vacíos y accesibles para lectura.
+            if (access(full_path, R_OK) < 0) {
+                perror("acceso a fichero de entrada");
+                result = -1;
+            } else {
+                result = add_input(files, count, total, full_path, st.st_size, blocksize);
+            }
+        }
+        // La lista conserva su propia copia; esta ruta temporal ya no hace falta.
+        // Los subdirectorios y otros tipos de entrada no se incorporan.
+        free(full_path);
+        if (result < 0) break;
+    }
+    // Cierro el listado tanto al finalizar como si se interrumpió por un error.
+    closedir(dir);
+    return result;
+}
+// ************* HASTA AQUI LA RECOGIDA DE FICHEROS DE ENTRADA
+// ********************************************************************
 
 
 static int file_info(const char *f, int *is_reg_file, int *is_dir, int *is_readable, int *is_writable, int *is_executable, size_t *fsize) {
@@ -77,10 +189,12 @@ int main(int argc, char *argv[]) {
     }
     int res, is_dir, is_reg_file, is_readable, is_writable, is_executable;
     size_t input_file_size;
-    res = file_info(input_file, &is_reg_file, NULL, &is_readable, NULL, NULL, &input_file_size);
-    if ((res == -1) || !is_reg_file  || !is_readable) {
+    res = file_info(input_file, &is_reg_file, &is_dir, &is_readable, NULL, NULL, &input_file_size);
+    if ((res == -1) || (!is_reg_file && !is_dir) || !is_readable) {
         fprintf(stderr, "fichero de entrada inválido\n"); return 1;
     }
+    // Guardo el tipo de entrada antes de reutilizar is_dir para validar la salida.
+    int input_is_dir = is_dir;
     res = file_info(output_dir, NULL, &is_dir, NULL, &is_writable, NULL, NULL);
     if ((res == -1) || !is_dir || !is_writable) {
         fprintf(stderr, "directorio de salida inválido\n"); return 1;
@@ -92,6 +206,26 @@ int main(int argc, char *argv[]) {
 
     // ************* CREO UNA VARIABLE QUE ES EL NUMERO DE ARGUMENTOS DE EL PROGRAMA
     int argc_program = argc - 8;
+
+    
+    // ********************************************************************
+    // ************* PREPARO LOS FICHEROS Y EL NUMERO TOTAL DE TAREAS
+    input_entry *files = NULL;
+    size_t file_count = 0;
+    int num_blocks = 0;
+    // La misma lista sirve para una entrada individual o para un directorio.
+    if (collect_inputs(input_file, input_is_dir, blocksize,
+                       &files, &file_count, &num_blocks) < 0) {
+        free_inputs(files, file_count);
+        return 1;
+    }
+    // Sin bloques no hay trabajo: termino sin reservar trabajadores.
+    if (num_blocks == 0) {
+        free_inputs(files, file_count);
+        return 0;
+    }
+    // ************* HASTA AQUI LA PREPARACION DE LAS TAREAS DE ENTRADA
+    // ********************************************************************
 
 
     // ********************************************************************
@@ -128,17 +262,7 @@ int main(int argc, char *argv[]) {
     int sockets_trabajadores[nworkers];
 
 
-    // ************* OBTENGO EL TAMANO DEL FICHERO
-    struct stat st;
-    if (stat(input_file, &st) < 0) {
-        perror("stat");
-        return 1;
-    }
-    long long int total_size = st.st_size;
-
-    // ************* CALCULO CUANTOS BLOQUES OCUPA EL FICHERO 
-    // ************* REDONDEANDO HACIA ARRIBA (CALCULO CUANTAS TAREAS VOY A MANDAR)
-    int num_blocks = (total_size + blocksize - 1) / blocksize;
+    // ************* EL TOTAL SUMA LOS BLOQUES DE TODOS LOS FICHEROS DE ENTRADA
 
     // ************* QUIERO SEPARAR DOS VARIABLES QUE INICIAN CON EL MISMO CONTENIDO
     // ************* PERO UNA NO SE VA A MODIFICAR (num_blocks), Y OTRA SI (tareas_left)
@@ -195,6 +319,12 @@ int main(int argc, char *argv[]) {
         // ************* AHORA DEBO CONECTARME AL TRABAJADOR CON create_socket_cln_by_addr()
         // ************* CREO EL SOCKET CLIENTE QUE SE VA A CONECTAR AL TRABAJADOR
         // ************* y lo CONECTO
+        // Consumimos todas las direcciones reservadas, pero solo conectamos
+        // trabajadores para los que existe una primera tarea.
+        if (i >= num_blocks) continue;
+        // La tarea global i determina la ruta y el bloque local que enviaré.
+        int local_block;
+        input_file = (char *) task_input(files, i, &local_block);
         int s_trabajador;
         if ((s_trabajador=create_socket_cln_by_addr(ip_trabaj, puerto_trabaj))<0) return 1;
 
@@ -266,7 +396,8 @@ int main(int argc, char *argv[]) {
 
 
         // ************************ ENVIO AL TRABAJADOR EL NUMERO DE BLOQUE ****************************
-        int num_bloque = i;
+        // Envío el bloque relativo al fichero, no el índice global de la tarea.
+        int num_bloque = local_block;
         num_bloque = htonl(num_bloque); // lo paso a formato red
         if (write(s_trabajador, &num_bloque, sizeof(int))<0) {
             perror("[Maestro] -conectado con Trabajador- Error en write del NUMERO DE BLOQUE"); close(s_trabajador); return 1;
@@ -318,6 +449,9 @@ int main(int argc, char *argv[]) {
 
 
 
+    // Solo vigilo sockets de trabajadores realmente conectados y con tarea.
+    if (nworkers > num_blocks) nworkers = num_blocks;
+
     // ************* INICIALIZAR ELEMENTOS PARA SELECT(), LOS SETS DE DESCRIPTORES
     fd_set descript_sockets, copia_descript_sockets;
     int socket_mayor, num_descriptores;
@@ -355,6 +489,9 @@ int main(int argc, char *argv[]) {
                     eliminarElemento(sockets_trabajadores, &nworkers, i); // con esta funcion ya quito el Trabajador y resto a nworkers 1
                 }
                 else{ // se ha recibido un mensaje del trabajador
+                    // Localizo la siguiente tarea global y su bloque dentro del fichero.
+                    int local_block;
+                    input_file = (char *) task_input(files, num_blocks - tareas_left, &local_block);
                     // ************************ ENVIO AL TRABAJADOR EL NOMBRE DEL PROGRAMA ****************************
                     // ************* ENVIO AL TRABAJADOR LA LONGITUD DEL STRING QUE VA A RECIBIR
                     int len_program = strlen(program) + 1; // para incluir el \n
@@ -414,7 +551,8 @@ int main(int argc, char *argv[]) {
 
 
                     // ************************ ENVIO AL TRABAJADOR EL NUMERO DE BLOQUE ****************************
-                    int num_bloque = num_blocks - tareas_left;
+                    // Al cambiar de fichero, su primer bloque vuelve a ser el cero.
+                    int num_bloque = local_block;
                     num_bloque = htonl(num_bloque); // lo paso a formato red
                     if (write(i, &num_bloque, sizeof(int))<0) {
                         perror("[Maestro] -conectado con Trabajador- Error en write del NUMERO DE BLOQUE"); close(i); return 1;
@@ -524,6 +662,9 @@ int main(int argc, char *argv[]) {
 
     // CIERRO LA CONEXION CON EL MANAGER
     close(s_manager);
+
+    // Ya no se enviarán tareas: libero las rutas y la lista de entrada.
+    free_inputs(files, file_count);
 
     return 0;
 }

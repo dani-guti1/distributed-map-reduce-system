@@ -189,7 +189,11 @@ void connection_handler(int s){
         // ********************************************************************
         // ************* AQUI CONSTRUYO LA RUTA DEL FICHERO DE SALIDA QUE VOY A GENERAR
         // ************* CON SU NUMERO DE BLOQUE EN EL NOMBRE
-        char *nombre_fich = basename(input_file);
+        // Busco la última barra para separar el directorio del nombre del fichero.
+        // Conservo input_file intacto: después lo usaré para abrir la entrada.
+        const char *nombre_fich = strrchr(input_file, '/');
+        // Sin barra, la ruta recibida ya es el nombre del fichero.
+        nombre_fich = nombre_fich ? nombre_fich + 1 : input_file;
         int long_a_construir = strlen(output_dir) + strlen(nombre_fich) + 8; // sumo 8 para el /, el -, el 00000, y el \0 del final
         char ruta_nuevo_fich[long_a_construir];
         snprintf(ruta_nuevo_fich, long_a_construir, "%s/%s-%05d", output_dir, nombre_fich, num_bloque);
