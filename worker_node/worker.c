@@ -14,6 +14,8 @@
 #include <libgen.h>
 #include <string.h>
 #include <sys/sendfile.h>
+#include <errno.h>
+#include <limits.h>
 
 
 
@@ -27,8 +29,8 @@ void imprimir(char **array_de_strings, int tamano_array){
 
 
 
-// solo recibe una petición por conexión
-void connection_handler(int s){
+// Atiendo las peticiones de una conexión y comparto el contador (el contador para simular caída) entre conexiones.
+void connection_handler(int s, int *peticiones_hasta_caida, int parametro_caida){
     int res;
     // ************* WHILE DE RECIBO Y EJECUCION DE TAREAS
     while(1){
@@ -152,8 +154,10 @@ void connection_handler(int s){
             // ************* RECIBO LA LONGITUD DEL STRING QUE VOY A RECIBIR
             int len_argumento;
             if ((res=recv(s, &len_argumento, sizeof(int), MSG_WAITALL))!=sizeof(int)) {
-                if(res == 0) printf("Cliente desconectado. Tareas finalizadas. EN RECIBO DE LONGITUD DE ARGUMENTO\n"); break; // el cliente se ha desconectado. Me salgo del bucle while de recibo y ejecucion de tareas, ya han finalizado.
-                perror("error en recv de la LONGITUD de un String. El String que contiene el ARGUMENTO");
+                // Una petición incompleta no debe consumir el contador de caídas.
+                if(res == 0) printf("Cliente desconectado. Peticion incompleta en RECIBO DE LONGITUD DE ARGUMENTO.\n");
+                else perror("error en recv de la LONGITUD del ARGUMENTO");
+                close(s);
                 return;
             }
             len_argumento = ntohl(len_argumento); // paso a formato de mi maquina
@@ -161,8 +165,10 @@ void connection_handler(int s){
             // ************* RECIBO EL NOMBRE DEL ARGUMENTO (el string)
             char *argumento= malloc(len_argumento);
             if ((res=recv(s, argumento, len_argumento, MSG_WAITALL))!=len_argumento) {
-                if(res == 0) printf("Cliente desconectado. Tareas finalizadas. EN RECIBO DE STRING DE ARGUMENTO\n"); break; // el cliente se ha desconectado. Me salgo del bucle while de recibo y ejecucion de tareas, ya han finalizado.
-                perror("error en recv del STRING. El String que contiene el ARGUMENTO");
+                // No simulo la recepción de una tarea hasta tener todos sus datos.
+                if(res == 0) printf("Cliente desconectado. Peticion incompleta en RECIBO DE STRING DE ARGUMENTO.\n");
+                else perror("error en recv del STRING del ARGUMENTO");
+                close(s);
                 return;
             }
             printf("Recibido el Argumento %d:\t\t%s\n", i+1, argumento);
@@ -182,6 +188,21 @@ void connection_handler(int s){
         // ************* (LA INFORMACION DE LA TAREA A REALIZAR)
         // ********************************************************************
 
+
+        // ********************************************************************
+        // ************* SIMULO LA CAIDA TRAS RECIBIR UNA PETICION COMPLETA
+        // Sin argumento opcional, el contador vale -1 y no se modifica.
+        if (*peticiones_hasta_caida > 0) {
+            // Descuento la petición antes de crear su salida o ejecutar el programa.
+            (*peticiones_hasta_caida)--;
+            if (*peticiones_hasta_caida == 0) {
+                printf("\n[WORKER] WORKER CAÍDO ANTES DE PROCESAR LA PETICION %d (PARAMETRO DE CAIDA: %d). CLIENTE CONECTADO Y TODOS LOS DATOS RECIBIDOS. FICHERO: %s; BLOQUE: %d. PETICIONES ANTERIORES COMPLETADAS: %d. ESTA TAREA NO SE PROCESA. SALIDA: EXIT(1).\n", parametro_caida, parametro_caida, input_file, num_bloque, parametro_caida - 1);
+                exit(1);
+            }
+            printf("[WORKER] PETICION COMPLETA RECIBIDA. PROCESO ESTA TAREA; LA CAIDA OCURRIRA TRAS RECIBIR %d PETICIONES MAS.\n", *peticiones_hasta_caida);
+        }
+        // ************* HASTA AQUI LA COMPROBACION DE CAIDA POR PETICIONES
+        // ********************************************************************
 
         printf("procesando bloque %d\n", num_bloque);
 
@@ -317,10 +338,39 @@ void connection_handler(int s){
 
 int main(int argc, char *argv[]) {
 
-    if (argc!=3) {
-        fprintf(stderr, "Usage: %s manager_host manager_port\n", argv[0]);
+    if (argc!=3 && argc!=4) {
+        fprintf(stderr, "Usage: %s manager_host manager_port [peticiones_hasta_caida]\n", argv[0]);
         return 1;
     }
+
+    // ********************************************************************
+    // ************* CONFIGURO EL ARGUMENTO OPCIONAL DE SIMULACION DE CAIDAS
+    // El contador para simular caída vive en main para conservarse al cambiar de conexión.
+    int peticiones_hasta_caida = -1;
+    if (argc == 4) {
+        char *fin;
+        errno = 0;
+        long valor = strtol(argv[3], &fin, 10);
+        // Rechazo texto, valores negativos y números fuera del rango de int.
+        if (errno == ERANGE || fin == argv[3] || *fin != '\0' ||
+            valor < 0 || valor > INT_MAX) {
+            fprintf(stderr, "peticiones_hasta_caida debe ser un entero entre 0 y %d\n", INT_MAX);
+            return 1;
+        }
+        peticiones_hasta_caida = (int) valor;
+    }
+    // Conservo el parámetro original para identificar la petición que provoca la caída.
+    int parametro_caida = peticiones_hasta_caida;
+    // Informo del modo elegido antes del registro en el manager.
+    if (peticiones_hasta_caida < 0) {
+        printf("[WORKER] SIMULACION DE CAIDAS DESACTIVADA. FUNCIONAMIENTO NORMAL.\n");
+    } else if (peticiones_hasta_caida == 0) {
+        printf("[WORKER] CAIDA PROGRAMADA DESPUES DEL ALTA EN EL MANAGER Y ANTES DE ACCEPT.\n");
+    } else {
+        printf("[WORKER] CAIDA PROGRAMADA AL RECIBIR LA PETICION %d, ANTES DE PROCESARLA.\n", peticiones_hasta_caida);
+    }
+    // ************* HASTA AQUI LA CONFIGURACION DE LA SIMULACION DE CAIDAS
+    // ********************************************************************
 
     int s, s_conec, s_manager;
     unsigned int addr_size;
@@ -394,6 +444,12 @@ int main(int argc, char *argv[]) {
     // ************* AHORA ESPERO A QUE SE CONECTE UN MAESTRO Y ME MANDE TAREAS
     while(1) {
         addr_size=sizeof(clnt_addr);
+        // ************************ SIMULO LA CAIDA DESPUES DEL ALTA Y ANTES DE ACCEPT
+        if (peticiones_hasta_caida == 0) {
+            printf("\n[WORKER] WORKER CAÍDO JUSTO ANTES DE ACCEPT DE UN CLIENTE (MAESTRO) (PARAMETRO DE CAIDA: 0): NINGUN CLIENTE ACEPTADO NI TAREA RECIBIDA O PROCESADA. solo se dio de alta en el manager. SALIDA: EXIT(1).\n");
+            exit(1);
+        }
+        // ******************************************************************************************
         // acepta la conexión
         if ((s_conec=accept(s, (struct sockaddr *)&clnt_addr, &addr_size))<0){
             perror("error en accept");
@@ -402,7 +458,7 @@ int main(int argc, char *argv[]) {
         }
         printf("conectado cliente con ip %s y puerto %u (formato red)\n",
                 inet_ntoa(clnt_addr.sin_addr), clnt_addr.sin_port); // se escribe la ip en formato decimal y en formato de host, el puerto sí sigue en formato de red
-	connection_handler(s_conec);
+	connection_handler(s_conec, &peticiones_hasta_caida, parametro_caida);
     }
     close(s); // cierra el socket general
     return 0;
