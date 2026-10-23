@@ -12,6 +12,7 @@
 #include <sys/uio.h>
 #include <dirent.h>
 #include <limits.h>
+#include <errno.h>
 
 // ************* REPRESENTO CADA FICHERO DE ENTRADA Y SUS BLOQUES
 typedef struct input_entry {
@@ -168,6 +169,129 @@ void eliminarElemento(int arr[], int *size, int elem) {
     (*size)--;
 }
 
+// ************************ ENVIO TODOS LOS BYTES SIN TERMINAR POR SIGPIPE
+static int send_all(int socket, const void *data, size_t length) {
+    const char *bytes = data;
+    while (length > 0) {
+        ssize_t sent = send(socket, bytes, length, MSG_NOSIGNAL);
+        if (sent < 0 && errno == EINTR) continue;
+        if (sent <= 0) return -1;
+        bytes += sent;
+        length -= sent;
+    }
+    return 0;
+}
+// ******************************************************************************************
+
+
+// ********************************************************************
+// ************* ENVIO UNA TAREA CON EL MISMO PROTOCOLO EN CADA ASIGNACION
+// Centralizo el envío para usarlo tanto con tareas nuevas como pendientes.
+static int send_task(int s_trabajador, const char *program, const char *input_file,
+                     const char *output_dir, int blocksize, int local_block,
+                     int argc_program, char **argv) {
+    // ************************ ENVIO AL TRABAJADOR EL NOMBRE DEL PROGRAMA ****************************
+    // ************* ENVIO AL TRABAJADOR LA LONGITUD DEL STRING QUE VA A RECIBIR
+    int len_program = strlen(program) + 1; // para incluir el \n
+    len_program = htonl(len_program); // lo paso a formato red
+    if (send_all(s_trabajador, &len_program, sizeof(int))<0) {
+        perror("[Maestro] -conectado con Trabajador- Error en write de la LONGITUD del String que va a mandar. El String que contiene el PROGRAMA"); return -1;
+    }
+    // ************* ENVIO AL TRABAJADOR EL NOMBRE DEL PROGRAMA
+    // no se usa & porque ya es un puntero
+    if (send_all(s_trabajador, program, strlen(program) + 1)<0) {
+        perror("[Maestro] -conectado con Trabajador- Error en write del STRING que va a mandar. El String que contiene el PROGRAMA"); return -1;
+    }
+    // *****************************************************************************************
+
+
+
+    // ************************ ENVIO AL TRABAJADOR EL NOMBRE DEL FICHERO DE ENTRADA *************************
+    // ************* ENVIO AL TRABAJADOR LA LONGITUD DEL STRING QUE VA A RECIBIR
+    int len_input_file = strlen(input_file) + 1; // para incluir el \n
+    len_input_file = htonl(len_input_file); // lo paso a formato red
+    if (send_all(s_trabajador, &len_input_file, sizeof(int))<0) {
+        perror("[Maestro] -conectado con Trabajador- Error en write de la LONGITUD del String que va a mandar. El String que contiene el INPUT FILE"); return -1;
+    }
+    // ************* ENVIO AL TRABAJADOR EL NOMBRE DEL INPUT FILE
+    // no se usa & porque ya es un puntero
+    if (send_all(s_trabajador, input_file, strlen(input_file) + 1)<0) {
+        perror("[Maestro] -conectado con Trabajador- Error en write del STRING que va a mandar. El String que contiene el INPUT FILE"); return -1;
+    }
+    // *********************************************************************************************
+
+
+
+    // ************************ ENVIO AL TRABAJADOR EL NOMBRE DEL DIRECTORIO DE SALIDA *************************
+    // ************* ENVIO AL TRABAJADOR LA LONGITUD DEL STRING QUE VA A RECIBIR
+    int len_output_dir = strlen(output_dir) + 1; // para incluir el \n
+    len_output_dir = htonl(len_output_dir); // lo paso a formato red
+    if (send_all(s_trabajador, &len_output_dir, sizeof(int))<0) {
+        perror("[Maestro] -conectado con Trabajador- Error en write de la LONGITUD del String que va a mandar. El String que contiene el OUTPUT DIRECTORY"); return -1;
+    }
+    // ************* ENVIO AL TRABAJADOR EL NOMBRE DEL OUTPUT DIRECTORY
+    // no se usa & porque ya es un puntero
+    if (send_all(s_trabajador, output_dir, strlen(output_dir) + 1)<0) {
+        perror("[Maestro] -conectado con Trabajador- Error en write del STRING que va a mandar. El String que contiene el OUTPUT DIRECTORY"); return -1;
+    }
+    // *********************************************************************************************
+
+
+
+    // ************************ ENVIO AL TRABAJADOR EL TAMANO DE BLOQUE ****************************
+    blocksize = htonl(blocksize); // lo paso a formato red
+    if (send_all(s_trabajador, &blocksize, sizeof(int))<0) {
+        perror("[Maestro] -conectado con Trabajador- Error en write del TAMANO DE BLOQUE"); return -1;
+    }
+    blocksize = ntohl(blocksize); // lo regreso al formato de mi maquina
+    // *********************************************************************************************
+
+
+
+    // ************************ ENVIO AL TRABAJADOR EL NUMERO DE BLOQUE ****************************
+    // Envío el bloque relativo al fichero, no el índice global de la tarea.
+    int num_bloque = local_block;
+    num_bloque = htonl(num_bloque); // lo paso a formato red
+    if (send_all(s_trabajador, &num_bloque, sizeof(int))<0) {
+        perror("[Maestro] -conectado con Trabajador- Error en write del NUMERO DE BLOQUE"); return -1;
+    }
+    // *********************************************************************************************
+
+
+
+    // ************************ ENVIO AL TRABAJADOR EL NÚMERO DE ARGUMENTOS DE PROGRAM *************
+    argc_program = htonl(argc_program); // lo paso a formato red
+    if (send_all(s_trabajador, &argc_program, sizeof(int))<0) {
+        perror("[Maestro] -conectado con Trabajador- Error en write del NUMERO DE ARGUMENTOS"); return -1;
+    }
+    argc_program = ntohl(argc_program); // lo regreso al formato de mi maquina
+    // *********************************************************************************************
+
+
+
+    // ************************ BUCLE DE ENVIO DE ARGUMENTOS ***************************************
+    for(int i=0; i < argc_program; i++){
+        // ************************ ENVIO AL TRABAJADOR EL NOMBRE DEL ARGUMENTO ********************
+        // ************* ENVIO AL TRABAJADOR LA LONGITUD DEL STRING QUE VA A RECIBIR
+        int len_argumento = strlen(argv[8+i]) + 1; // para incluir el \n
+        len_argumento = htonl(len_argumento); // lo paso a formato red
+        if (send_all(s_trabajador, &len_argumento, sizeof(int))<0) {
+            perror("[Maestro] -conectado con Trabajador- Error en write de la LONGITUD del String que va a mandar. El String que contiene el ARGUMENTO"); return -1;
+        }
+        // ************* ENVIO AL TRABAJADOR EL NOMBRE DEL ARGUMENTO
+        // no se usa & porque ya es un puntero
+        if (send_all(s_trabajador, argv[8+i], strlen(argv[8+i]) + 1)<0) {
+            perror("[Maestro] -conectado con Trabajador- Error en write del STRING que va a mandar. El String que contiene el ARGUMENTO"); return -1;
+        }
+        // *****************************************************************************************
+    }
+    // *********************************************************************************************
+
+    return 0;
+}
+// ************* HASTA AQUI EL ENVIO COMPLETO DE UNA TAREA
+// ********************************************************************
+
 int main(int argc, char *argv[]) {
     if (argc<8) {
         fprintf(stderr, "Usage: %s manager_host manager_port num_workers blocksize input_file output_dir program args...\n", argv[0]);
@@ -260,6 +384,17 @@ int main(int argc, char *argv[]) {
     // ************* CREO UN ARRAY QUE CONTENDRA TANTOS ELEMENTOS COMO TRABAJADORES
     // ************* CADA ELEMENTO SERA UN SOCKET CONECTADO CON UN TRABAJADOR
     int sockets_trabajadores[nworkers];
+    // ********************************************************************
+    // ************* PREPARO EL REGISTRO DE TAREAS Y LA COLA FIFO DE PENDIENTES
+    // Cada posición identifica un socket y la tarea global que espera confirmación.
+    // El valor -1 en tareas_asignadas indica un trabajador disponible y conectado.
+    int tareas_asignadas[nworkers];
+    // Cada trabajador se descarta una sola vez (cuando se cae): aporta como máximo una tarea a la cola.
+    int tareas_pendientes[nworkers];
+    int inicio_pendientes = 0;
+    int num_pendientes = 0;
+    // ************* HASTA AQUI LAS ESTRUCTURAS DE SEGUIMIENTO DEL TRABAJO
+    // ********************************************************************
 
 
     // ********************************************************************
@@ -345,7 +480,7 @@ int main(int argc, char *argv[]) {
         printf("[MAP] TRABAJADOR RESERVADO %d CONECTADO. ASIGNO TAREA %d: FICHERO %s, BLOQUE %d.\n", i + 1, tarea_actual + 1, input_file, local_block);
 
         // ************* GUARDO EL SOCKET DEL TRABAJADOR EN EL ARRAY
-        sockets_trabajadores[trabajadores_conectados++] = s_trabajador;
+        // Registro el socket solo si se envía correctamente la primera tarea.
         // ************************************************************************************************
 
 
@@ -353,104 +488,20 @@ int main(int argc, char *argv[]) {
         
 
 
-        // ************************ ENVIO AL TRABAJADOR EL NOMBRE DEL PROGRAMA ****************************
-        // ************* ENVIO AL TRABAJADOR LA LONGITUD DEL STRING QUE VA A RECIBIR
-        int len_program = strlen(program) + 1; // para incluir el \n
-        len_program = htonl(len_program); // lo paso a formato red
-        if (write(s_trabajador, &len_program, sizeof(int))<0) {
-            perror("[Maestro] -conectado con Trabajador- Error en write de la LONGITUD del String que va a mandar. El String que contiene el PROGRAMA"); close(s_trabajador); return 1;
+        // ************************ REGISTRO Y ENVIO LA TAREA ASIGNADA
+        tareas_asignadas[trabajadores_conectados] = tarea_actual;
+        if (send_task(s_trabajador, program, input_file, output_dir, blocksize,
+                      local_block, argc_program, argv) < 0) {
+            // Una caída durante el envío también deja la tarea sin confirmar.
+            tareas_pendientes[(inicio_pendientes + num_pendientes) % trabajadores_reservados] = tarea_actual;
+            num_pendientes++;
+            printf("[MAP] TRABAJADOR CAIDO DURANTE EL ENVIO. TAREA %d PENDIENTE EN FIFO.\n", tarea_actual + 1);
+            close(s_trabajador);
+        } else {
+            sockets_trabajadores[trabajadores_conectados++] = s_trabajador;
         }
-        // ************* ENVIO AL TRABAJADOR EL NOMBRE DEL PROGRAMA
-        // no se usa & porque ya es un puntero
-        if (write(s_trabajador, program, strlen(program) + 1)<0) {
-            perror("[Maestro] -conectado con Trabajador- Error en write del STRING que va a mandar. El String que contiene el PROGRAMA"); close(s_trabajador); return 1;
-        }
-        // *****************************************************************************************
+        // ******************************************************************************************
 
-
-
-        // ************************ ENVIO AL TRABAJADOR EL NOMBRE DEL FICHERO DE ENTRADA *************************
-        // ************* ENVIO AL TRABAJADOR LA LONGITUD DEL STRING QUE VA A RECIBIR
-        int len_input_file = strlen(input_file) + 1; // para incluir el \n
-        len_input_file = htonl(len_input_file); // lo paso a formato red
-        if (write(s_trabajador, &len_input_file, sizeof(int))<0) {
-            perror("[Maestro] -conectado con Trabajador- Error en write de la LONGITUD del String que va a mandar. El String que contiene el INPUT FILE"); close(s_trabajador); return 1;
-        }
-        // ************* ENVIO AL TRABAJADOR EL NOMBRE DEL INPUT FILE
-        // no se usa & porque ya es un puntero
-        if (write(s_trabajador, input_file, strlen(input_file) + 1)<0) {
-            perror("[Maestro] -conectado con Trabajador- Error en write del STRING que va a mandar. El String que contiene el INPUT FILE"); close(s_trabajador); return 1;
-        }
-        // *********************************************************************************************
-
-
-
-        // ************************ ENVIO AL TRABAJADOR EL NOMBRE DEL DIRECTORIO DE SALIDA *************************
-        // ************* ENVIO AL TRABAJADOR LA LONGITUD DEL STRING QUE VA A RECIBIR
-        int len_output_dir = strlen(output_dir) + 1; // para incluir el \n
-        len_output_dir = htonl(len_output_dir); // lo paso a formato red
-        if (write(s_trabajador, &len_output_dir, sizeof(int))<0) {
-            perror("[Maestro] -conectado con Trabajador- Error en write de la LONGITUD del String que va a mandar. El String que contiene el OUTPUT DIRECTORY"); close(s_trabajador); return 1;
-        }
-        // ************* ENVIO AL TRABAJADOR EL NOMBRE DEL OUTPUT DIRECTORY
-        // no se usa & porque ya es un puntero
-        if (write(s_trabajador, output_dir, strlen(output_dir) + 1)<0) {
-            perror("[Maestro] -conectado con Trabajador- Error en write del STRING que va a mandar. El String que contiene el OUTPUT DIRECTORY"); close(s_trabajador); return 1;
-        }
-        // *********************************************************************************************
-
-
-
-        // ************************ ENVIO AL TRABAJADOR EL TAMANO DE BLOQUE ****************************
-        blocksize = htonl(blocksize); // lo paso a formato red
-        if (write(s_trabajador, &blocksize, sizeof(int))<0) {
-            perror("[Maestro] -conectado con Trabajador- Error en write del TAMANO DE BLOQUE"); close(s_trabajador); return 1;
-        }
-        blocksize = ntohl(blocksize); // lo regreso al formato de mi maquina
-        // *********************************************************************************************
-
-
-
-        // ************************ ENVIO AL TRABAJADOR EL NUMERO DE BLOQUE ****************************
-        // Envío el bloque relativo al fichero, no el índice global de la tarea.
-        int num_bloque = local_block;
-        num_bloque = htonl(num_bloque); // lo paso a formato red
-        if (write(s_trabajador, &num_bloque, sizeof(int))<0) {
-            perror("[Maestro] -conectado con Trabajador- Error en write del NUMERO DE BLOQUE"); close(s_trabajador); return 1;
-        }
-        // *********************************************************************************************
-
-
-
-        // ************************ ENVIO AL TRABAJADOR EL NÚMERO DE ARGUMENTOS DE PROGRAM *************
-        argc_program = htonl(argc_program); // lo paso a formato red
-        if (write(s_trabajador, &argc_program, sizeof(int))<0) {
-            perror("[Maestro] -conectado con Trabajador- Error en write del NUMERO DE ARGUMENTOS"); close(s_trabajador); return 1;
-        }
-        argc_program = ntohl(argc_program); // lo regreso al formato de mi maquina
-        // *********************************************************************************************
-
-
-
-        // ************************ BUCLE DE ENVIO DE ARGUMENTOS ***************************************
-        for(int i=0; i < argc_program; i++){
-            // ************************ ENVIO AL TRABAJADOR EL NOMBRE DEL ARGUMENTO ********************
-            // ************* ENVIO AL TRABAJADOR LA LONGITUD DEL STRING QUE VA A RECIBIR
-            int len_argumento = strlen(argv[8+i]) + 1; // para incluir el \n
-            len_argumento = htonl(len_argumento); // lo paso a formato red
-            if (write(s_trabajador, &len_argumento, sizeof(int))<0) {
-                perror("[Maestro] -conectado con Trabajador- Error en write de la LONGITUD del String que va a mandar. El String que contiene el ARGUMENTO"); close(s_trabajador); return 1;
-            }
-            // ************* ENVIO AL TRABAJADOR EL NOMBRE DEL ARGUMENTO
-            // no se usa & porque ya es un puntero
-            if (write(s_trabajador, argv[8+i], strlen(argv[8+i]) + 1)<0) {
-                perror("[Maestro] -conectado con Trabajador- Error en write del STRING que va a mandar. El String que contiene el ARGUMENTO"); close(s_trabajador); return 1;
-            }
-            // *****************************************************************************************
-        }
-        // *********************************************************************************************
-
-        
         // ************* UNA TAREA MENOS
         tareas_left--;
     }
@@ -481,220 +532,121 @@ int main(int argc, char *argv[]) {
     // ************* HASTA AQUI LA COMPROBACION DEL REPARTO INICIAL
     // ********************************************************************
 
-    // ************* INICIALIZAR ELEMENTOS PARA SELECT(), LOS SETS DE DESCRIPTORES
-    fd_set descript_sockets, copia_descript_sockets;
-    int socket_mayor, num_descriptores;
-    char resp_trabaj;
+    // *************************************************************************************
+    // ***************** CONFIRMO TAREAS Y REASIGNO LAS PENDIENTES EN FIFO *******************
+    // *************************************************************************************
+    // Mantengo posiciones estables: un socket caído pasa a -1, sin mover sus tareas.
+    int trabajadores_activos = trabajadores_conectados;
+    int tareas_completadas = 0;
+    int resultado = 0;
+    while (tareas_completadas < num_blocks) {
+        if (trabajadores_activos == 0) {
+            printf("[MAP] SIN TRABAJADORES DISPONIBLES Y CON TRABAJO INCOMPLETO. TERMINO CON CODIGO 3.\n");
+            resultado = 3;
+            break;
+        }
 
-    // ************* INICIALIZO Y RELLENO EL SET DE DESCRIPTORES
-    FD_ZERO(&descript_sockets);
-    for(int i=0; i<nworkers; i++){
-        FD_SET(sockets_trabajadores[i], &descript_sockets);
+        // Reconstruyo los descriptores para excluir definitivamente los caídos.
+        fd_set disponibles;
+        FD_ZERO(&disponibles);
+        int socket_mayor = -1;
+        for (int j = 0; j < trabajadores_conectados; j++) {
+            int socket = sockets_trabajadores[j];
+            if (socket < 0) continue;
+            FD_SET(socket, &disponibles);
+            if (socket > socket_mayor) socket_mayor = socket;
+        }
+        int listos = select(socket_mayor + 1, &disponibles, NULL, NULL, NULL);
+        if (listos < 0) {
+            if (errno == EINTR) continue;
+            perror("error en select esperando confirmaciones de tareas");
+            resultado = 1;
+            break;
+        }
+
+        for (int j = 0; j < trabajadores_conectados; j++) {
+            int socket = sockets_trabajadores[j];
+            if (socket < 0 || !FD_ISSET(socket, &disponibles)) continue;
+            char respuesta;
+            ssize_t recibidos = recv(socket, &respuesta, sizeof(respuesta), MSG_WAITALL);
+            if (recibidos < 0 && errno == EINTR) continue;
+
+            // ********************************************************************
+            // ************* DETECTO UNA CAIDA Y GUARDO SU TAREA SIN CONFIRMAR
+            if (recibidos <= 0) {
+                if (tareas_asignadas[j] >= 0) {
+                    int tarea = tareas_asignadas[j];
+                    tareas_pendientes[(inicio_pendientes + num_pendientes) % trabajadores_reservados] = tarea;
+                    num_pendientes++;
+                    printf("[MAP] TRABAJADOR CAIDO (SOCKET %d). TAREA %d GUARDADA EN FIFO; PENDIENTES: %d.\n", socket, tarea + 1, num_pendientes);
+                } else {
+                    printf("[MAP] TRABAJADOR DISPONIBLE DESCONECTADO (SOCKET %d), SIN TAREA ASIGNADA.\n", socket);
+                }
+                close(socket);
+                sockets_trabajadores[j] = -1;
+                tareas_asignadas[j] = -1;
+                trabajadores_activos--;
+                continue;
+            }
+            // ************* HASTA AQUI LA DETECCION DE CAIDAS Y EL REGISTRO FIFO
+            // ********************************************************************
+
+            // Solo la confirmación K permite dar una tarea por completada.
+            if (respuesta != 'K' || tareas_asignadas[j] < 0) {
+                fprintf(stderr, "[MAP] RESPUESTA INESPERADA DEL TRABAJADOR (SOCKET %d).\n", socket);
+                resultado = 1;
+                break;
+            }
+            printf("[MAP] TAREA %d CONFIRMADA POR EL TRABAJADOR (SOCKET %d).\n", tareas_asignadas[j] + 1, socket);
+            tareas_completadas++;
+            tareas_asignadas[j] = -1;
+
+            // ********************************************************************
+            // ************* PRIORIZO LA TAREA PENDIENTE MAS ANTIGUA SOBRE LA ENTRADA
+            int siguiente_tarea;
+            if (num_pendientes > 0) {
+                siguiente_tarea = tareas_pendientes[inicio_pendientes];
+                inicio_pendientes = (inicio_pendientes + 1) % trabajadores_reservados;
+                num_pendientes--;
+                printf("[MAP] REASIGNO TAREA PENDIENTE %d EN FIFO AL SOCKET %d.\n", siguiente_tarea + 1, socket);
+            } else if (tareas_left > 0) {
+                siguiente_tarea = num_blocks - tareas_left;
+                tareas_left--;
+                printf("[MAP] ASIGNO NUEVA TAREA %d AL SOCKET %d.\n", siguiente_tarea + 1, socket);
+            } else {
+                // Lo mantengo conectado: podrá reutilizarse en el siguiente incremento.
+                printf("[MAP] TRABAJADOR DISPONIBLE Y CONECTADO (SOCKET %d).\n", socket);
+                continue;
+            }
+
+            int bloque;
+            const char *fichero = task_input(files, siguiente_tarea, &bloque);
+            tareas_asignadas[j] = siguiente_tarea;
+            if (send_task(socket, program, fichero, output_dir, blocksize,
+                          bloque, argc_program, argv) < 0) {
+                // Si el envío falla, vuelvo a encolar la tarea y descarto el socket.
+                tareas_pendientes[(inicio_pendientes + num_pendientes) % trabajadores_reservados] = siguiente_tarea;
+                num_pendientes++;
+                printf("[MAP] CAIDA DURANTE EL ENVIO. TAREA %d GUARDADA EN FIFO.\n", siguiente_tarea + 1);
+                close(socket);
+                sockets_trabajadores[j] = -1;
+                tareas_asignadas[j] = -1;
+                trabajadores_activos--;
+            }
+            // ************* HASTA AQUI LA SELECCION Y EL ENVIO DE LA SIGUIENTE TAREA
+            // ********************************************************************
+        }
+        if (resultado != 0) break;
     }
+    // ************* HASTA AQUI LA CONFIRMACION Y REASIGNACION DE TAREAS
+    // ********************************************************************
 
-    // ************* SACO CUAL ES EL DESCRIPTOR MAYOR
-    socket_mayor = mayor(sockets_trabajadores, nworkers);
-
-    // ************* BUCLE MIENTRAS QUEDEN TAREAS
-    while(tareas_left > 0){
-        copia_descript_sockets = descript_sockets; // select() modifica la variable: sacamos una copia
-        num_descriptores = select(socket_mayor + 1, &copia_descript_sockets, NULL, NULL, NULL);
-        if(num_descriptores < 0){
-            perror("error en select");
-            for(int i=0; i<nworkers; i++){
-                close(sockets_trabajadores[i]);
-            }
-            return 1;
-        }
-
-        // ************* SELECT INDICA QUE HAY num_descriptores DESCRIPTORES ABIERTOS
-        for(int i=0; num_descriptores!=0 && tareas_left > 0; i++){
-            if(FD_ISSET(i, &copia_descript_sockets)){
-                num_descriptores--;
-                res = recv(i, &resp_trabaj, sizeof(char), MSG_WAITALL);
-                if(res <= 0){ // se ha desconectado el Trabajador o se ha caido
-                    close(i);
-                    FD_CLR(i, &descript_sockets);
-                    eliminarElemento(sockets_trabajadores, &nworkers, i); // con esta funcion ya quito el Trabajador y resto a nworkers 1
-                }
-                else{ // se ha recibido un mensaje del trabajador
-                    // Localizo la siguiente tarea global y su bloque dentro del fichero.
-                    int local_block;
-                    input_file = (char *) task_input(files, num_blocks - tareas_left, &local_block);
-                    // ************************ ENVIO AL TRABAJADOR EL NOMBRE DEL PROGRAMA ****************************
-                    // ************* ENVIO AL TRABAJADOR LA LONGITUD DEL STRING QUE VA A RECIBIR
-                    int len_program = strlen(program) + 1; // para incluir el \n
-                    len_program = htonl(len_program); // lo paso a formato red
-                    if (write(i, &len_program, sizeof(int))<0) {
-                        perror("[Maestro] -conectado con Trabajador- Error en write de la LONGITUD del String que va a mandar. El String que contiene el PROGRAMA"); close(i); return 1;
-                    }
-                    // ************* ENVIO AL TRABAJADOR EL NOMBRE DEL PROGRAMA
-                    // no se usa & porque ya es un puntero
-                    if (write(i, program, strlen(program) + 1)<0) {
-                        perror("[Maestro] -conectado con Trabajador- Error en write del STRING que va a mandar. El String que contiene el PROGRAMA"); close(i); return 1;
-                    }
-                    // *****************************************************************************************
-
-
-
-                    // ************************ ENVIO AL TRABAJADOR EL NOMBRE DEL INPUT FILE *************************
-                    // ************* ENVIO AL TRABAJADOR LA LONGITUD DEL STRING QUE VA A RECIBIR
-                    int len_input_file = strlen(input_file) + 1; // para incluir el \n
-                    len_input_file = htonl(len_input_file); // lo paso a formato red
-                    if (write(i, &len_input_file, sizeof(int))<0) {
-                        perror("[Maestro] -conectado con Trabajador- Error en write de la LONGITUD del String que va a mandar. El String que contiene el INPUT FILE"); close(i); return 1;
-                    }
-                    // ************* ENVIO AL TRABAJADOR EL NOMBRE DEL INPUT FILE
-                    // no se usa & porque ya es un puntero
-                    if (write(i, input_file, strlen(input_file) + 1)<0) {
-                        perror("[Maestro] -conectado con Trabajador- Error en write del STRING que va a mandar. El String que contiene el INPUT FILE"); close(i); return 1;
-                    }
-                    // *********************************************************************************************
-
-
-
-                    // ************************ ENVIO AL TRABAJADOR EL NOMBRE DEL OUTPUT DIRECTORY *************************
-                    // ************* ENVIO AL TRABAJADOR LA LONGITUD DEL STRING QUE VA A RECIBIR
-                    int len_output_dir = strlen(output_dir) + 1; // para incluir el \n
-                    len_output_dir = htonl(len_output_dir); // lo paso a formato red
-                    if (write(i, &len_output_dir, sizeof(int))<0) {
-                        perror("[Maestro] -conectado con Trabajador- Error en write de la LONGITUD del String que va a mandar. El String que contiene el OUTPUT DIRECTORY"); close(i); return 1;
-                    }
-                    // ************* ENVIO AL TRABAJADOR EL NOMBRE DEL OUTPUT DIRECTORY
-                    // no se usa & porque ya es un puntero
-                    if (write(i, output_dir, strlen(output_dir) + 1)<0) {
-                        perror("[Maestro] -conectado con Trabajador- Error en write del STRING que va a mandar. El String que contiene el OUTPUT DIRECTORY"); close(i); return 1;
-                    }
-                    // *********************************************************************************************
-
-
-
-                    // ************************ ENVIO AL TRABAJADOR EL TAMANO DE BLOQUE ****************************
-                    blocksize = htonl(blocksize); // lo paso a formato red
-                    if (write(i, &blocksize, sizeof(int))<0) {
-                        perror("[Maestro] -conectado con Trabajador- Error en write del TAMANO DE BLOQUE"); close(i); return 1;
-                    }
-                    blocksize = ntohl(blocksize); // lo regreso al formato de mi maquina
-                    // *********************************************************************************************
-
-
-
-                    // ************************ ENVIO AL TRABAJADOR EL NUMERO DE BLOQUE ****************************
-                    // Al cambiar de fichero, su primer bloque vuelve a ser el cero.
-                    int num_bloque = local_block;
-                    num_bloque = htonl(num_bloque); // lo paso a formato red
-                    if (write(i, &num_bloque, sizeof(int))<0) {
-                        perror("[Maestro] -conectado con Trabajador- Error en write del NUMERO DE BLOQUE"); close(i); return 1;
-                    }
-                    // *********************************************************************************************
-
-
-
-                    // ************************ ENVIO AL TRABAJADOR EL NÚMERO DE ARGUMENTOS DE PROGRAM *************
-                    argc_program = htonl(argc_program); // lo paso a formato red
-                    if (write(i, &argc_program, sizeof(int))<0) {
-                        perror("[Maestro] -conectado con Trabajador- Error en write del NUMERO DE ARGUMENTOS"); close(i); return 1;
-                    }
-                    argc_program = ntohl(argc_program); // lo regreso al formato de mi maquina
-                    // *********************************************************************************************
-
-
-
-                    // ************************ BUCLE DE ENVIO DE ARGUMENTOS ***************************************
-                    for(int k=0; k < argc_program; k++){
-                        // ************************ ENVIO AL TRABAJADOR EL NOMBRE DEL ARGUMENTO ********************
-                        // ************* ENVIO AL TRABAJADOR LA LONGITUD DEL STRING QUE VA A RECIBIR
-                        int len_argumento = strlen(argv[8+k]) + 1; // para incluir el \n
-                        len_argumento = htonl(len_argumento); // lo paso a formato red
-                        if (write(i, &len_argumento, sizeof(int))<0) {
-                            perror("[Maestro] -conectado con Trabajador- Error en write de la LONGITUD del String que va a mandar. El String que contiene el ARGUMENTO"); close(i); return 1;
-                        }
-                        // ************* ENVIO AL TRABAJADOR EL NOMBRE DEL ARGUMENTO
-                        // no se usa & porque ya es un puntero
-                        if (write(i, argv[8+k], strlen(argv[8+k]) + 1)<0) {
-                            perror("[Maestro] -conectado con Trabajador- Error en write del STRING que va a mandar. El String que contiene el ARGUMENTO"); close(i); return 1;
-                        }
-                        // *****************************************************************************************
-                    }
-                    // *********************************************************************************************
-
-
-                    // ************* UNA TAREA MENOS
-                    tareas_left--;
-                }
-            }
-        }
+    // Cierro los workers al terminar todo el trabajo, no cuando se agota la entrada.
+    for (int j = 0; j < trabajadores_conectados; j++) {
+        if (sockets_trabajadores[j] >= 0) close(sockets_trabajadores[j]);
     }
-    // ************* SE HAN ENVIADO TODAS LAS TAREAS !!!!!!!
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-// ************* SACO CUAL ES EL DESCRIPTOR MAYOR
-    socket_mayor = mayor(sockets_trabajadores, nworkers);
-
-// ************* AHORA TENGO QUE ESPERAR POR LA RESPUESTA DE LOS TRABAJADORES (Y CUANDO LA OBTENGA CERRAR SU SOCKET)
-// ************* BUCLE MIENTRAS QUEDEN TRABAJADORES HACIENDO TAREAS
-    while(nworkers > 0){
-        copia_descript_sockets = descript_sockets; // select() modifica la variable: sacamos una copia
-        num_descriptores = select(socket_mayor + 1, &copia_descript_sockets, NULL, NULL, NULL);
-        if(num_descriptores < 0){
-            perror("error en select 2");
-            for(int i=0; i<nworkers; i++){
-                close(sockets_trabajadores[i]);
-            }
-            return 1;
-        }
-
-        // ************* SELECT INDICA QUE HAY num_descriptores DESCRIPTORES ABIERTOS
-        for(int i=0; num_descriptores!=0; i++){
-            if(FD_ISSET(i, &copia_descript_sockets)){
-                num_descriptores--;
-                res = recv(i, &resp_trabaj, sizeof(char), MSG_WAITALL);
-                if(res <= 0){ // se ha desconectado el Trabajador o se ha caido
-                    close(i);
-                    FD_CLR(i, &descript_sockets);
-                    eliminarElemento(sockets_trabajadores, &nworkers, i); // con esta funcion ya quito el Trabajador y resto a nworkers 1
-                }
-                else{ // se ha recibido un mensaje del trabajador
-                    // pero ya se acabaron las tareas (select() anterior)
-                    // entonces lo que tengo que hacer es cerrar el socket, porque ese trabajador ya ha completado su tarea y no hay mas tareas
-                    // Asi le indico que ya se ha terminado el trabajo completo y que espere por otro Maestro
-                    close(i);
-                    FD_CLR(i, &descript_sockets);
-
-                    eliminarElemento(sockets_trabajadores, &nworkers, i); // con esta funcion ya quito el Trabajador y resto a nworkers 1
-                    // ************* UN TRABAJADOR MENOS
-                }
-            }
-        }
-    }
-    // ************* SE HAN RECIBIDO TODOS LOS MENSAJES DE 'OK'-TAREA COMPLETADA- DE LOS TRABAJADORES
-    // ************* SE HAN COMPLETADO TODAS LAS TAREAS !!!!!!!
-
-
-
-
-    // CIERRO LA CONEXION CON EL MANAGER
     close(s_manager);
-
-    // Ya no se enviarán tareas: libero las rutas y la lista de entrada.
     free_inputs(files, file_count);
-
-    return 0;
+    if (resultado == 0) printf("[MAP] TODAS LAS TAREAS COMPLETADAS Y CONFIRMADAS.\n");
+    return resultado;
 }
-
