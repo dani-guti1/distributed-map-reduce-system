@@ -262,6 +262,15 @@ int main(int argc, char *argv[]) {
     int sockets_trabajadores[nworkers];
 
 
+    // ********************************************************************
+    // ************* DISTINGO LOS TRABAJADORES RESERVADOS DE LOS CONECTADOS
+    // Debo recibir todas las direcciones, aunque algunas conexiones fallen.
+    int trabajadores_reservados = nworkers;
+    // Solo guardo sockets válidos, sin huecos por trabajadores descartados.
+    int trabajadores_conectados = 0;
+    // ********************************************************************
+
+
     // ************* EL TOTAL SUMA LOS BLOQUES DE TODOS LOS FICHEROS DE ENTRADA
 
     // ************* QUIERO SEPARAR DOS VARIABLES QUE INICIAN CON EL MISMO CONTENIDO
@@ -274,7 +283,7 @@ int main(int argc, char *argv[]) {
     // *************************************************************************************
     // ****************************** BUCLE DE ENVIO DE TAREAS *****************************
     // *************************************************************************************
-    for(int i=0; i<nworkers; i++){
+    for(int i=0; i<trabajadores_reservados; i++){
 
         // ************************************************************************************************
         // ************* RECIBO DEL MANAGER
@@ -321,15 +330,22 @@ int main(int argc, char *argv[]) {
         // ************* y lo CONECTO
         // Consumimos todas las direcciones reservadas, pero solo conectamos
         // trabajadores para los que existe una primera tarea.
-        if (i >= num_blocks) continue;
-        // La tarea global i determina la ruta y el bloque local que enviaré.
-        int local_block;
-        input_file = (char *) task_input(files, i, &local_block);
+        if (tareas_left == 0) continue;
         int s_trabajador;
-        if ((s_trabajador=create_socket_cln_by_addr(ip_trabaj, puerto_trabaj))<0) return 1;
+        if ((s_trabajador=create_socket_cln_by_addr(ip_trabaj, puerto_trabaj))<0) {
+            // No consumo ninguna tarea: la recibirá el siguiente trabajador accesible.
+            printf("[MAP] TRABAJADOR RESERVADO %d INACCESIBLE. DESCARTADO PARA ESTE TRABAJO.\n", i + 1);
+            continue;
+        }
+
+        // El índice de tarea depende de los envíos, no del número de intentos.
+        int tarea_actual = num_blocks - tareas_left;
+        int local_block;
+        input_file = (char *) task_input(files, tarea_actual, &local_block);
+        printf("[MAP] TRABAJADOR RESERVADO %d CONECTADO. ASIGNO TAREA %d: FICHERO %s, BLOQUE %d.\n", i + 1, tarea_actual + 1, input_file, local_block);
 
         // ************* GUARDO EL SOCKET DEL TRABAJADOR EN EL ARRAY
-        sockets_trabajadores[i] = s_trabajador;
+        sockets_trabajadores[trabajadores_conectados++] = s_trabajador;
         // ************************************************************************************************
 
 
@@ -449,8 +465,21 @@ int main(int argc, char *argv[]) {
 
 
 
-    // Solo vigilo sockets de trabajadores realmente conectados y con tarea.
-    if (nworkers > num_blocks) nworkers = num_blocks;
+    // ********************************************************************
+    // ************* COMPRUEBO SI HAY TRABAJADORES PARA CONTINUAR EL TRABAJO
+    // No llamo a mayor() ni a select() con una lista vacía de trabajadores.
+    if (trabajadores_conectados == 0) {
+        printf("[MAP] SIN TRABAJADORES DISPONIBLES. TERMINO CON CODIGO 3.\n");
+        // El cierre permite al manager liberar toda la reserva del trabajo.
+        close(s_manager);
+        free_inputs(files, file_count);
+        return 3;
+    }
+    // El reparto posterior utiliza únicamente los sockets realmente conectados.
+    nworkers = trabajadores_conectados;
+    printf("[MAP] REPARTO INICIAL COMPLETADO: %d TRABAJADORES CONECTADOS; %d TAREAS POR ASIGNAR.\n", nworkers, tareas_left);
+    // ************* HASTA AQUI LA COMPROBACION DEL REPARTO INICIAL
+    // ********************************************************************
 
     // ************* INICIALIZAR ELEMENTOS PARA SELECT(), LOS SETS DE DESCRIPTORES
     fd_set descript_sockets, copia_descript_sockets;
