@@ -30,6 +30,64 @@ srv_addr_arr *workers_list; // declaro afuera para que sea una variable global
 
 
 
+// ********************************************************************
+// ************* WORKER REGISTRATION
+// The caller has consumed W (worker identification) and retains ownership of
+// the socket and registry. K acknowledges that the worker has been registered.
+static void handle_worker_registration(int worker_socket,
+                                       unsigned int worker_ip_in_network_order,
+                                       srv_addr_arr *worker_registry) {
+    struct in_addr worker_address = { .s_addr = worker_ip_in_network_order };
+    char worker_ip[INET_ADDRSTRLEN];
+    // Use a local buffer because multiple registration threads can log at once.
+    if (inet_ntop(AF_INET, &worker_address, worker_ip, sizeof(worker_ip)) == NULL) {
+        snprintf(worker_ip, sizeof(worker_ip), "unknown");
+    }
+    printf("[MANAGER] Registration requested by worker at %s; waiting for its task port.\n",
+           worker_ip);
+
+    // The connection supplies the IP, but the worker announces its task server
+    // port separately. The registry requires both values in network byte order.
+    unsigned short worker_port_in_network_order;
+    ssize_t received_bytes = recv(worker_socket, &worker_port_in_network_order,
+                                 sizeof(worker_port_in_network_order), MSG_WAITALL);
+    if (received_bytes != sizeof(worker_port_in_network_order)) {
+        if (received_bytes < 0) {
+            perror("[MANAGER] Failed to receive worker task port");
+        } else {
+            fprintf(stderr,
+                    "[MANAGER] Incomplete registration from %s: received %zd of %zu port bytes.\n",
+                    worker_ip, received_bytes, sizeof(worker_port_in_network_order));
+        }
+        return;
+    }
+    printf("[MANAGER] Task endpoint received: %s:%u; adding worker to registry.\n",
+           worker_ip, (unsigned int) ntohs(worker_port_in_network_order));
+
+    if (srv_addr_arr_add(worker_registry, worker_ip_in_network_order,
+                         worker_port_in_network_order) == -1) {
+        fprintf(stderr, "[MANAGER] Failed to register worker at %s:%u.\n",
+                worker_ip, (unsigned int) ntohs(worker_port_in_network_order));
+        return;
+    }
+    printf("[MANAGER] Worker registered at %s:%u; sending confirmation.\n",
+           worker_ip, (unsigned int) ntohs(worker_port_in_network_order));
+
+    // Registration precedes confirmation. If sending fails, the entry remains:
+    // the supplied registry API has no operation to remove a registered worker.
+    const char registration_confirmation = 'K';
+    if (write(worker_socket, &registration_confirmation,
+              sizeof(registration_confirmation)) != sizeof(registration_confirmation)) {
+        perror("[MANAGER] Failed to send worker registration confirmation");
+        return;
+    }
+    printf("[MANAGER] Registration confirmation sent to worker at %s:%u.\n",
+           worker_ip, (unsigned int) ntohs(worker_port_in_network_order));
+}
+// ************* END OF WORKER REGISTRATION
+// ********************************************************************
+
+
 // ********************************************************************************************
 // ************************************ FUNCION DEL THREAD ************************************
 // ************************** SOLO RECIBE UNA PETICION POR CONEXION ***************************
@@ -43,68 +101,29 @@ void *connection_handler(void *arg){
 
     // ************** PRIMERO RECIBO EL IDENTIFICADOR PARA SABER QUE CLIENTE ES (MAESTRO O TRABAJADOR) Y QUE HACER **************
     if ((res=recv(thinf->socket, &id, sizeof(char), MSG_WAITALL))!=sizeof(char)) {
-        if (res!=0) perror("error en read del Identificador");
+        if (res!=0) perror("[MANAGER] Failed to receive request identifier");
         close(thinf->socket);
         return NULL;
     }
 
-    printf("Recibido: %c\n", id);
+    printf("[MANAGER] Request identifier received: %c.\n", id);
     
 
 
 
-    // ***************** SI EL CLIENTE ES UN TRABAJADOR (W) *****************
-    if(id == 'W'){ // el cliente que ha llegado es un Trabajador (W)
+    // ************************ HANDLING A WORKER REGISTRATION REQUEST
+    if (id == 'W') {
+        handle_worker_registration(thinf->socket, thinf->client_addr.sin_addr.s_addr,
+                                   workers_list);
 
-
-        // ************* Recivo el PUERTO DE CONEXION DEL TRABAJADOR (el que usa como SERVIDOR)
-        unsigned short puerto;
-        if ((res=recv(thinf->socket, &puerto, sizeof(unsigned short), MSG_WAITALL))!=sizeof(unsigned short)) {
-            if (res!=0) perror("[Manager] -conectado con un Trabajador- Error en read del Puerto del Trabajador");
-            close(thinf->socket);
-            free(thinf);
-            printf("conexión del cliente cerrada\n\n");
-            return NULL;
-        }
-
-
-        // ************* DOY DE ALTA AL TRABAJADOR
-        // ************* ANADIENDOLO A LA ESTRUCTURA srv_addr_arr * que almacena sus datos, workers_list
-        unsigned int dir_ip = thinf->client_addr.sin_addr.s_addr;
-        if((srv_addr_arr_add(workers_list, dir_ip, puerto))==-1){
-            perror("[Manager] -conectado con un Trabajador- Error al Dar de Alta Trabajador (anadirlo en la estructura srv_addr_arr *)");
-            close(thinf->socket);
-            free(thinf);
-            printf("conexión del cliente cerrada\n\n");
-            return NULL;
-        }
-
-
-        // ************* ENVIO RESPUESTA OK al TRABAJADOR para que cierre su SOCKET CLIENTE
-        char ok = 'K';
-        if (write(thinf->socket, &ok, sizeof(char))!=sizeof(char)) {
-            perror("[Manager] -conectado con un Trabajador- Error en write enviando la Respuesta de OK al trabajador");
-            close(thinf->socket);
-            free(thinf);
-            printf("conexión del cliente cerrada\n\n");
-            return NULL;
-        }
-        
-
-        // ************* IMPRIMO el estado de la estructura, MOSTRANDO EL VALOR de sus entradas. Para depurar.
-        srv_addr_arr_print("Estado actual de la lista de Trabajadores (despues de alta):", workers_list);
-
-
-        // ************* CIERRO el SOCKET que tengo con el TRABAJADOR, ya he terminado
+        // Registration uses a short-lived connection. The handler releases its
+        // resources after both successful and failed registration attempts.
         close(thinf->socket);
         free(thinf);
-        printf("conexión del cliente cerrada\n\n");
+        printf("[MANAGER] Worker registration connection closed.\n");
         return NULL;
     }
-
-
-
-
+    // ******************************************************************************************
 
 
     // ***************** SI EL CLIENTE ES UN MAESTRO (M) *****************
@@ -280,8 +299,8 @@ int main(int argc, char *argv[]) {
             close(s);
             return 1;
         }
-        printf("Conectado cliente con ip %s y puerto %u (formato red)\n",
-                inet_ntoa(clnt_addr.sin_addr), clnt_addr.sin_port); // se escribe la ip en formato decimal y en formato de host, el puerto sí sigue en formato de red
+        printf("[MANAGER] Client connected from %s:%u.\n",
+                inet_ntoa(clnt_addr.sin_addr), (unsigned int) ntohs(clnt_addr.sin_port));
         // crea el thread de servicio
         thread_info *thinf = malloc(sizeof(thread_info)); // aquí, con este puntero a thread_info, se arregla el tema de que en la siguiente iteracion se sobreescriba, afectando así a todos los threads que lo tendrían comun y cambiado cada vez
         thinf->socket=s_conec;
