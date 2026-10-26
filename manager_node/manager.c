@@ -88,6 +88,134 @@ static void handle_worker_registration(int worker_socket,
 // ********************************************************************
 
 
+// ********************************************************************
+// ************* RESERVED WORKER ADDRESSES
+// Addresses are already in network byte order. INADDR_NONE is the existing
+// protocol's failure marker; the client expects an IP before each port.
+static int send_reserved_worker_addresses(int client_socket,
+                                         srv_addr_arr *worker_registry,
+                                         int worker_count,
+                                         const int *reserved_worker_ids) {
+    const unsigned int unavailable_address = INADDR_NONE;
+    for (int index = 0; index < worker_count; index++) {
+        unsigned int worker_ip_in_network_order;
+        unsigned short worker_port_in_network_order;
+        int worker_id = reserved_worker_ids[index];
+        if (srv_addr_arr_get(worker_registry, worker_id,
+                             &worker_ip_in_network_order,
+                             &worker_port_in_network_order) < 0) {
+            fprintf(stderr, "[MANAGER] Cannot read address for worker %d (client socket %d).\n",
+                    worker_id, client_socket);
+            if (write(client_socket, &unavailable_address,
+                      sizeof(unavailable_address)) != sizeof(unavailable_address)) {
+                perror("[MANAGER] Failed to send unavailable worker address");
+                return -1;
+            }
+            continue;
+        }
+
+        if (write(client_socket, &worker_ip_in_network_order,
+                  sizeof(worker_ip_in_network_order)) != sizeof(worker_ip_in_network_order)) {
+            perror("[MANAGER] Failed to send reserved worker IP");
+            return -1;
+        }
+        if (write(client_socket, &worker_port_in_network_order,
+                  sizeof(worker_port_in_network_order)) != sizeof(worker_port_in_network_order)) {
+            perror("[MANAGER] Failed to send reserved worker port");
+            return -1;
+        }
+        printf("[MANAGER] Address sent for worker %d (task port %u, client socket %d).\n",
+               worker_id, (unsigned int) ntohs(worker_port_in_network_order), client_socket);
+    }
+    return 0;
+}
+// ************* END OF RESERVED WORKER ADDRESSES
+// ********************************************************************
+
+
+// ************************ WAITING FOR THE RESERVATION OWNER
+static void wait_for_reservation_owner(int client_socket) {
+    // The client keeps this connection open for the lifetime of its job.
+    // Preserve the existing one-read contract, including unexpected data/errors.
+    printf("[MANAGER] Reservation held for client socket %d; waiting for job end.\n",
+           client_socket);
+    char client_message;
+    ssize_t received_bytes = recv(client_socket, &client_message, sizeof(client_message), 0);
+    if (received_bytes == 0) {
+        printf("[MANAGER] Client socket %d disconnected; releasing its reservation.\n",
+               client_socket);
+    } else if (received_bytes < 0) {
+        perror("[MANAGER] Reservation wait failed; releasing reserved workers");
+    } else {
+        fprintf(stderr, "[MANAGER] Unexpected data from client socket %d; ending reservation wait.\n",
+                client_socket);
+    }
+}
+// ******************************************************************************************
+
+
+// ************************ RELEASING RESERVED WORKERS
+static void release_reserved_workers(int client_socket,
+                                     srv_addr_arr *worker_registry,
+                                     int worker_count,
+                                     const int *reserved_worker_ids) {
+    // Release changes availability, not registration: later clients can reserve
+    // these workers again. The caller owns the array of registry identifiers.
+    if (srv_addr_arr_free(worker_registry, worker_count, reserved_worker_ids) < 0) {
+        fprintf(stderr, "[MANAGER] Failed to release %d workers for client socket %d.\n",
+                worker_count, client_socket);
+        return;
+    }
+    printf("[MANAGER] Released %d workers for client socket %d; available for new reservations.\n",
+           worker_count, client_socket);
+}
+// ******************************************************************************************
+
+
+// ********************************************************************
+// ************* WORKER RESERVATION LIFECYCLE
+// The caller has consumed M (Master) and owns the connection. Unlike registration,
+// a successful reservation remains associated with this connection until job end.
+static void handle_worker_reservation(int client_socket, srv_addr_arr *worker_registry) {
+    int requested_worker_count;
+    // The existing client sends this count in host byte order. Keep compatibility;
+    // converting it requires a coordinated protocol change in map.c.
+    ssize_t received_bytes = recv(client_socket, &requested_worker_count,
+                                 sizeof(requested_worker_count), MSG_WAITALL);
+    if (received_bytes != sizeof(requested_worker_count)) {
+        fprintf(stderr, "[MANAGER] Incomplete reservation request on client socket %d (received %zd bytes).\n",
+                client_socket, received_bytes);
+        return;
+    }
+    printf("[MANAGER] Client socket %d requested %d workers.\n",
+           client_socket, requested_worker_count);
+
+    int reserved_worker_ids[requested_worker_count];
+    if (srv_addr_arr_alloc(worker_registry, requested_worker_count, reserved_worker_ids) < 0) {
+        printf("[MANAGER] Reservation denied for client socket %d: cannot reserve %d workers.\n",
+               client_socket, requested_worker_count);
+        const unsigned int unavailable_address = INADDR_NONE;
+        if (write(client_socket, &unavailable_address,
+                  sizeof(unavailable_address)) != sizeof(unavailable_address)) {
+            perror("[MANAGER] Failed to send reservation denial");
+        }
+        return;
+    }
+    printf("[MANAGER] Reserved %d workers for client socket %d.\n",
+           requested_worker_count, client_socket);
+
+    if (send_reserved_worker_addresses(client_socket, worker_registry,
+                                       requested_worker_count, reserved_worker_ids) < 0) {
+        return;
+    }
+    wait_for_reservation_owner(client_socket);
+    release_reserved_workers(client_socket, worker_registry,
+                             requested_worker_count, reserved_worker_ids);
+}
+// ************* END OF WORKER RESERVATION LIFECYCLE
+// ********************************************************************
+
+
 // ********************************************************************************************
 // ************************************ FUNCION DEL THREAD ************************************
 // ************************** SOLO RECIBE UNA PETICION POR CONEXION ***************************
@@ -96,7 +224,6 @@ void *connection_handler(void *arg){
     char id;
     int res;
     thread_info *thinf = arg; // argumento recibido
-    unsigned int ip_error = INADDR_NONE; // 
 
 
     // ************** PRIMERO RECIBO EL IDENTIFICADOR PARA SABER QUE CLIENTE ES (MAESTRO O TRABAJADOR) Y QUE HACER **************
@@ -126,121 +253,17 @@ void *connection_handler(void *arg){
     // ******************************************************************************************
 
 
-    // ***************** SI EL CLIENTE ES UN MAESTRO (M) *****************
-    else if(id == 'M'){ // el cliente que ha llegado es un Maestro (M) que quiere Reservar Trabajadores
-        
-
-        // ************* IMPRIMO el estado de la estructura, MOSTRANDO EL VALOR ACTUAL de sus entradas. Para depurar.
-        srv_addr_arr_print("Estado actual de la lista de Trabajadores (ANTES de hacer nada):", workers_list);
-
-
-        // ************* Recibo el NUMERO DE TRABAJADORES que el Maestro SOLICITA RESERVAR
-        int nworkers;
-        if ((res=recv(thinf->socket, &nworkers, sizeof(int), MSG_WAITALL))!=sizeof(int)) {
-            if (res!=0) perror("[Manager] -conectado con un Maestro- Error en read del Numero de Trabajadores que el Maestro solicita Reservar");
-            close(thinf->socket);
-            free(thinf);
-            printf("conexión del cliente cerrada\n\n");
-            return NULL;
-        }
-        
-        
-        // ************* IMPRIMO el numero de Trabajadores que el Maestro solicita reservar. Para depurar
-        printf("Recibido Numero de Trabajadores a Reservar: %d\n", nworkers);
-
-        
-        // ************* RESERVO EL NUMERO DE TRABAJADORES QUE ME PIDE EL MAESTRO
-        // ************* con la funcion srv_addr_arr_alloc(). CUIDADO si devuelve -1, no puede satisfacer la peticion y debo comunicarselo al Maestro
-        int lista_trabaj_reserv_ids[nworkers];
-        res = srv_addr_arr_alloc(workers_list, nworkers, lista_trabaj_reserv_ids);
-        printf("El valor de la llamada a la funcion srv_addr_arr_alloc() es: %d\n", res);
-        // Reserva el número de servidores indicado devolviendo sus ID en el parámetro
-        // lista_trabaj_reserv_ids. Retorna 0 si OK y -1 si error.
-
-
-        if(res==-1){// ****** ERROR AL RESERVAR TRABAJADORES
-            perror("ERROR AL RESERVAR LOS TRABAJADORES con srv_addr_arr_alloc()");
-            if (write(thinf->socket, &ip_error, sizeof(unsigned int))!=sizeof(unsigned int)) { // envio INADDR_NONE al Maestro, para que sepa que no se ha podido satisfacer la peticion
-                perror("[Manager] -conectado con un Maestro- Error en write enviando la Respuesta negativa (INADDR_NONE) de reserva de Trabajadores al Maestro");
-                close(thinf->socket);
-                free(thinf);
-                printf("conexión del cliente cerrada\n\n");
-                return NULL;
-            }
-        }
-        else{// ****** EXITO TRABAJADORES RESERVADOS, tengo en lista_trabaj_reserv_ids los IDs de los Trabajadores Reservados
-
-            // ************* IMPRIMO el estado de la estructura, MOSTRANDO EL VALOR ACTUAL de sus entradas. Para depurar.
-            srv_addr_arr_print("Estado actual de la lista de Trabajadores (despues de RESERVAR):", workers_list);
-
-            for(int i=0; i < nworkers; i++){
-                // ************* OBTENER LA IP Y EL PUERTO DEL TRABAJADOR RESERVADO con srv_addr_arr_get().
-                unsigned int dir_ip_trabaj;
-                unsigned short puerto_trabaj;
-                if(srv_addr_arr_get(workers_list, lista_trabaj_reserv_ids[i], &dir_ip_trabaj, &puerto_trabaj)<0){ 
-                    // ****** ERROR AL OBTENER LA IP Y PUERTO DEL TRABAJADOR
-                    perror("ERROR AL OBTENER LA IP Y PUERTO DEL TRABAJADOR con srv_addr_arr_get()");
-                    if (write(thinf->socket, &ip_error, sizeof(int))!=sizeof(int)) { // envio INADDR_NONE al Maestro, para que sepa que no se ha podido satisfacer la peticion (creo que con esto manejo correctamente el caso de error)
-                        perror("[Manager] -conectado con un Maestro- Error al obtener la dir IP y el Puerto del Trabajador con srv_addr_arr_get()");
-                        close(thinf->socket);
-                        free(thinf);
-                        printf("conexión del cliente cerrada\n\n");
-                        return NULL;
-                    }
-                }
-                else{ // ****** EXITO AL OBTENER LA IP Y PUERTO DEL TRABAJADOR RESERVADO, tengo la IP y el Puerto del Trabajador Reservado en dir_ip_trabaj y puerto_trabaj
-
-                    // ************* ENVIO LA DIR IP DEL TRABAJADOR RESERVADO
-                    if (write(thinf->socket, &dir_ip_trabaj, sizeof(unsigned int))!=sizeof(unsigned int)) { 
-                        perror("[Manager] -conectado con un Maestro- Error en write enviando la dir IP del Trabajador Reservado al Maestro");
-                        close(thinf->socket);
-                        free(thinf);
-                        printf("conexión del cliente cerrada\n\n");
-                        return NULL;
-                    }
-
-                    // ************* ENVIO EL PUERTO DEL TRABAJADOR RESERVADO
-                    if (write(thinf->socket, &puerto_trabaj, sizeof(unsigned short))!=sizeof(unsigned short)) {
-                        perror("[Manager] -conectado con un Maestro- Error en write enviando el Puerto del Trabajador Reservado al Maestro");
-                        close(thinf->socket);
-                        free(thinf);
-                        printf("conexión del cliente cerrada\n\n");
-                        return NULL;
-                    }
-                }
-            }
-
-            // ************* NO CIERRO EL SOCKET CON EL MAESTRO, debo mantener una CONEXION PERSISTENTE
-            // ************* para detectar su FINALIZACION voluntaria o involuntaria. Para ello hago una LECTURA del Socket (ignorando el valor obtenido)
-            // ************* el socket se desbloqueara de la lectura cuando el cliente haya TERMINADO
-            char fin[1];
-            ssize_t aux=recv(thinf->socket, fin, sizeof(char), 0); // no necesito usar &fin porque fin es el nombre de un array, es decir es un puntero ya en si mismo al primer elemento del array (que es un char)
-
-
-            // ************* DESBLOQUEO LOS TRABAJADORES que tenia RESERVADOS EL MAESTRO, 
-            // ************* con la funcion srv_addr_arr_free()
-            if((srv_addr_arr_free(workers_list, nworkers, lista_trabaj_reserv_ids))<0){
-                perror("[Manager] -conectado con un Maestro- Error al liberar los Trabajadores que estaba usando el Maestro que ha terminado");
-                close(thinf->socket);
-                free(thinf);
-                printf("conexión del cliente cerrada\n\n");
-                return NULL;
-            }
-
-
-            // ************* IMPRIMO el estado de la estructura, MOSTRANDO EL VALOR ACUTAL de sus entradas. Para depurar.
-            srv_addr_arr_print("Estado actual de la lista de Trabajadores (despues de LIBERAR):", workers_list);
-
-
-            // ************* FINALMENTE CIERRO EL SOCKET/LA CONEXION CON EL MAESTRO
-            close(thinf->socket);
-            free(thinf);
-            printf("conexión del cliente cerrada\n\n");
-            return NULL;
-        }
+    // ************************ HANDLING A WORKER RESERVATION REQUEST
+    else if (id == 'M') {
+        handle_worker_reservation(thinf->socket, workers_list);
+        // The reservation helper borrows the connection; this handler owns it.
+        printf("[MANAGER] Closing reservation connection for client socket %d.\n",
+               thinf->socket);
+        close(thinf->socket);
+        free(thinf);
+        return NULL;
     }
-    
-
+    // ******************************************************************************************
 
 
     // ***************** SI EL CLIENTE NO ES NINGUNA DE LAS DOS *****************
