@@ -39,6 +39,8 @@ static void handle_worker_registration(int worker_socket,
     // The connection supplies the IP, but the worker announces its task server
     // port separately. The registry requires both values in network byte order.
     unsigned short worker_port_in_network_order;
+    // TODO: Handle interrupted/partial TCP reads consistently across all request fields;
+    // MSG_WAITALL can still return early on signals, errors, or peer closure.
     ssize_t received_bytes = recv(worker_socket, &worker_port_in_network_order,
                                  sizeof(worker_port_in_network_order), MSG_WAITALL);
     if (received_bytes != sizeof(worker_port_in_network_order)) {
@@ -51,6 +53,7 @@ static void handle_worker_registration(int worker_socket,
         }
         return;
     }
+    // TODO: Reject task port zero before registration; it is not a connectable worker endpoint.
     printf("[MANAGER] Task endpoint received: %s:%u; adding worker to registry.\n",
            worker_ip, (unsigned int) ntohs(worker_port_in_network_order));
 
@@ -65,6 +68,10 @@ static void handle_worker_registration(int worker_socket,
 
     // Registration precedes confirmation. If sending fails, the entry remains:
     // the supplied registry API has no operation to remove a registered worker.
+    // TODO: Protect protocol writes from SIGPIPE and retry EINTR/partial sends;
+    // a disconnected peer must not terminate the whole manager. Share this with map.c.
+    // TODO: Undo registration if confirmation fails once the protected registry API
+    // supports removal; currently the manager can retain a stale worker entry.
     const char registration_confirmation = 'K';
     if (write(worker_socket, &registration_confirmation,
               sizeof(registration_confirmation)) != sizeof(registration_confirmation)) {
@@ -101,6 +108,8 @@ static int send_reserved_worker_addresses(int client_socket,
                 perror("[MANAGER] Failed to send unavailable worker address");
                 return -1;
             }
+            // TODO: Stop reporting addresses after a lookup failure and release the reservation;
+            // the client treats INADDR_NONE as rejection and will close the connection.
             continue;
         }
 
@@ -129,6 +138,8 @@ static void wait_for_reservation_owner(int client_socket) {
     // Preserve the existing one-read contract, including unexpected data/errors.
     printf("[MANAGER] Reservation held for client socket %d; waiting for job end.\n",
            client_socket);
+    // TODO: Retry EINTR and retain the reservation after unexpected client data;
+    // only EOF or a connection failure should release workers still owned by a client.
     char client_message;
     ssize_t received_bytes = recv(client_socket, &client_message, sizeof(client_message), 0);
     if (received_bytes == 0) {
@@ -167,6 +178,8 @@ static void release_reserved_workers(int client_socket,
 // The caller has consumed M (Master) and owns the connection. Unlike registration,
 // a successful reservation remains associated with this connection until job end.
 static void handle_worker_reservation(int client_socket, srv_addr_arr *worker_registry) {
+    // TODO: Migrate this count to network byte order together with map.c;
+    // the current host-order protocol is not portable across different byte orders.
     int requested_worker_count;
     // The existing client sends this count in host byte order. Keep compatibility;
     // converting it requires a coordinated protocol change in map.c.
@@ -180,6 +193,9 @@ static void handle_worker_reservation(int client_socket, srv_addr_arr *worker_re
     printf("[MANAGER] Client socket %d requested %d workers.\n",
            client_socket, requested_worker_count);
 
+    // TODO: Validate the untrusted count and bound storage before allocation;
+    // zero/negative values or a huge VLA can cause undefined behavior or stack exhaustion.
+    // Use checked allocation and release its storage on every exit path.
     int reserved_worker_ids[requested_worker_count];
     if (srv_addr_arr_alloc(worker_registry, requested_worker_count, reserved_worker_ids) < 0) {
         printf("[MANAGER] Reservation denied for client socket %d: cannot reserve %d workers.\n",
@@ -194,6 +210,8 @@ static void handle_worker_reservation(int client_socket, srv_addr_arr *worker_re
     printf("[MANAGER] Reserved %d workers for client socket %d.\n",
            requested_worker_count, client_socket);
 
+    // TODO: Release the allocated workers even if address transmission fails;
+    // the early return below currently leaves them reserved indefinitely.
     if (send_reserved_worker_addresses(client_socket, worker_registry,
                                        requested_worker_count, reserved_worker_ids) < 0) {
         return;
@@ -223,6 +241,8 @@ static void *handle_client_connection(void *argument) {
                    connection->client_socket);
         }
         close(connection->client_socket);
+        // TODO: Free connection before this early return to avoid a context leak
+        // whenever a client disconnects or reading the request identifier fails.
         // Existing limitation: this early return does not release the context.
         // Resource-error corrections are deferred from this structural refactor.
         return NULL;
@@ -267,12 +287,15 @@ static void start_connection_thread(int client_socket,
     // Copy the address: accept() reuses its local storage on the next iteration.
     // On successful thread creation, ownership of the context and socket passes
     // to the handler. Allocation/thread failures remain a separate pending fix.
+    // TODO: Check malloc before dereferencing connection; close client_socket on failure.
     connection_context *connection = malloc(sizeof(*connection));
     connection->client_socket = client_socket;
     connection->client_address = *client_address;
     connection->worker_registry = worker_registry;
 
     pthread_t connection_thread;
+    // TODO: Check pthread_create's returned error code; on failure, close the socket
+    // and free the context because no service thread takes ownership of either.
     pthread_create(&connection_thread, thread_attributes, handle_client_connection,
                    connection);
 }
@@ -283,6 +306,8 @@ static void start_connection_thread(int client_socket,
 static void initialize_thread_attributes(pthread_attr_t *thread_attributes) {
     // Detached threads release their runtime resources when they exit, so the
     // accept loop does not need to join long-lived reservation threads.
+    // TODO: Check attribute initialization/configuration return codes and propagate failure;
+    // destroy initialized attributes if configuration fails instead of using invalid state.
     pthread_attr_init(thread_attributes);
     pthread_attr_setdetachstate(thread_attributes, PTHREAD_CREATE_DETACHED);
 }
@@ -302,6 +327,8 @@ static int serve_client_connections(int listening_socket, srv_addr_arr *worker_r
         int client_socket = accept(listening_socket, (struct sockaddr *) &client_address,
                                    &client_address_size);
         if (client_socket < 0) {
+            // TODO: Retry accept after EINTR instead of stopping the manager;
+            // destroy thread_attributes before leaving the service loop on a fatal error.
             perror("[MANAGER] Failed to accept client connection");
             return 1;
         }
@@ -325,8 +352,13 @@ int main(int argument_count, char *arguments[]) {
 
     // The supplied registry has no destructor. It lives until process exit,
     // including while detached threads are handling active reservations.
+    // TODO: Check registry creation for NULL before starting to accept clients.
+    // TODO: Add registry destruction after coordinating service-thread shutdown
+    // when the protected registry API supports it; it currently has no destructor.
     srv_addr_arr *worker_registry = srv_addr_arr_create();
     // Preserve the existing atoi-based port interpretation in this refactor.
+    // TODO: Replace atoi with checked parsing and validate the range 0..65535;
+    // invalid text, negative values, and overflow must not silently select another port.
     unsigned short requested_port = atoi(arguments[1]);
     int listening_socket = create_socket_srv(requested_port, NULL);
     if (listening_socket < 0) {

@@ -160,3 +160,14 @@ User-facing explanations in this chat may remain in Spanish.
 - Prefer concise event messages over narration of individual instructions. When
   revising calls to supplied utilities that print their own output, inspect their
   formatting and modification restrictions rather than changing protected code.
+## Deferred Work and TODO Markers
+
+- Mark every postponed task or known unresolved defect with `TODO` in an English
+  comment next to the affected code. Explain what remains, why it matters, and
+  the constraint or dependency preventing completion. Do not leave vague markers.
+- If no code location applies, put the `TODO` in the relevant project document
+  and identify the affected file, function, or component.
+- Keep a matching entry in the increment's validation record when work is deferred,
+  so its location, context, and remaining action are easy to find.
+- Remove or update a `TODO` when its work is completed. Historical validation
+  records may retain earlier results, but must link to the subsequent resolution.
