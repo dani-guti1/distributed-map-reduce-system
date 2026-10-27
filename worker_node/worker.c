@@ -122,6 +122,108 @@ static int receive_task(int client_socket, struct task_request *task) {
 // ************* END OF TASK RECEPTION
 // ********************************************************************
 
+// ********************************************************************
+// ************* TASK EXECUTION
+
+// Runs only in the forked child. Its stdout becomes the task output file;
+// worker diagnostics must stay on stderr after redirection.
+static void run_task_program(const struct task_request *task, const char *output_path,
+                             int block_pipe[2]) {
+    close(block_pipe[1]);
+    // TODO: Check dup2 and open failures before execvp; otherwise the program can
+    // inherit incorrect streams. Error handling is deferred from this refactor.
+    dup2(block_pipe[0], STDIN_FILENO);
+    close(block_pipe[0]);
+
+    int output_descriptor = open(output_path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (output_descriptor < 0) {
+        fprintf(stderr, "[WORKER] Could not open task output %s: %s.\n",
+                output_path, strerror(errno));
+    }
+    dup2(output_descriptor, STDOUT_FILENO);
+    close(output_descriptor);
+
+    // TODO: Close inherited listening/client sockets in the child so execvp does
+    // not prolong their lifetime; descriptor ownership needs a separate cleanup.
+    execvp(task->arguments[0], task->arguments);
+    fprintf(stderr, "[WORKER] Could not execute program %s: %s.\n",
+            task->program, strerror(errno));
+    exit(1);
+}
+
+// Borrows the pipe's write end; the caller closes it to deliver EOF to the child.
+static void stream_task_block(const struct task_request *task, int pipe_write_descriptor) {
+    // TODO: Check input open failure and propagate transfer errors to the caller;
+    // the existing acknowledgment policy is preserved in this structural increment.
+    int input_descriptor = open(task->input_file, O_RDONLY);
+    off_t input_offset = (off_t) task->block_index * task->block_size;
+    int bytes_remaining = task->block_size;
+    printf("[WORKER] Streaming input=%s; block=%d; offset=%ld; maximum bytes=%d.\n",
+           task->input_file, task->block_index, input_offset, bytes_remaining);
+
+    // sendfile updates input_offset after each transfer. The final block can be
+    // shorter than block_size, so reaching EOF also ends the transfer.
+    while (bytes_remaining > 0) {
+        int bytes_sent = sendfile(pipe_write_descriptor, input_descriptor,
+                                  &input_offset, bytes_remaining);
+        if (bytes_sent < 0) {
+            // TODO: Handle EINTR and SIGPIPE when the child stops reading; robust
+            // transfer recovery is deferred to an error-handling increment.
+            fprintf(stderr, "[WORKER] Could not stream input=%s; block=%d: %s.\n",
+                    task->input_file, task->block_index, strerror(errno));
+            break;
+        }
+        if (bytes_sent == 0) {
+            break;
+        }
+        bytes_remaining -= bytes_sent;
+    }
+
+    close(input_descriptor);
+}
+
+// Borrows task data. Returns -1 on fork failure, otherwise 0 after the existing
+// wait step; 0 does not certify program success (see the wait TODO below).
+static int execute_task(const struct task_request *task) {
+    // Keep the original input path intact for opening the file in the parent.
+    const char *input_basename = strrchr(task->input_file, '/');
+    input_basename = input_basename ? input_basename + 1 : task->input_file;
+    // Existing suffix budget: '/', '-', five block digits, and the terminating NUL.
+    // TODO: Size the path for arbitrary block indices and bound stack allocation;
+    // more than five digits can truncate it. Path hardening is deferred.
+    int output_path_length = strlen(task->output_directory) + strlen(input_basename) + 8;
+    char output_path[output_path_length];
+    snprintf(output_path, output_path_length, "%s/%s-%05d",
+             task->output_directory, input_basename, task->block_index);
+    printf("[WORKER] Starting program=%s; input=%s; block=%d; output=%s.\n",
+           task->program, task->input_file, task->block_index, output_path);
+
+    int block_pipe[2];
+    // TODO: Check pipe creation and close both ends if fork fails; existing error
+    // paths remain unchanged until the resource-handling increment.
+    pipe(block_pipe);
+    pid_t child_process = fork();
+    if (child_process < 0) {
+        perror("[WORKER] Could not create task process");
+        return -1;
+    }
+    if (child_process == 0) {
+        run_task_program(task, output_path, block_pipe);
+    }
+
+    close(block_pipe[0]);
+    stream_task_block(task, block_pipe[1]);
+    // EOF lets the processing program finish even when the final block is short.
+    close(block_pipe[1]);
+    // TODO: Use waitpid for this child, handle interruption and inspect exit status
+    // before acknowledging success; changing the failure protocol is deferred.
+    wait(NULL);
+    return 0;
+}
+
+// ************* END OF TASK EXECUTION
+// ********************************************************************
+
 // The failure counter is shared across connections and advances only for complete tasks.
 void connection_handler(int s, int *peticiones_hasta_caida, int parametro_caida) {
     while (1) {
@@ -148,117 +250,21 @@ void connection_handler(int s, int *peticiones_hasta_caida, int parametro_caida)
         // ************* HASTA AQUI LA COMPROBACION DE CAIDA POR PETICIONES
         // ********************************************************************
 
-        printf("procesando bloque %d\n", task.block_index);
-
-
-        // ********************************************************************
-        // ************* AQUI CONSTRUYO LA RUTA DEL FICHERO DE SALIDA QUE VOY A GENERAR
-        // ************* CON SU NUMERO DE BLOQUE EN EL NOMBRE
-        // Busco la última barra para separar el directorio del nombre del fichero.
-        // Conservo task.input_file intacto: después lo usaré para abrir la entrada.
-        const char *nombre_fich = strrchr(task.input_file, '/');
-        // Sin barra, la ruta recibida ya es el nombre del fichero.
-        nombre_fich = nombre_fich ? nombre_fich + 1 : task.input_file;
-        int long_a_construir = strlen(task.output_directory) + strlen(nombre_fich) + 8; // sumo 8 para el /, el -, el 00000, y el \0 del final
-        char ruta_nuevo_fich[long_a_construir];
-        snprintf(ruta_nuevo_fich, long_a_construir, "%s/%s-%05d", task.output_directory, nombre_fich, task.block_index);
-        printf("El nombre del fichero de salida a crear es: %s\n", ruta_nuevo_fich);
-
-        // ************* HASTA AQUI FUE LA CONSTRUCCION DE LA RUTA DEL FICHERO DE SALIDA QUE VOY A GENERAR
-        // ************* CON SU NUMERO DE BLOQUE EN EL NOMBRE
-        // ********************************************************************
-
-
-
-
-        // ************* CREO EL PIPE
-        int pipefd[2];
-        pipe(pipefd);
-
-
-
-
-        // ********************************************************************
-        // ************* AHORA CREO UN PROCESO HIJO QUE EJECUTA EL PROGRAMA RECIBIDO
-        // ************* usando fork() + execlp()
-        pid_t pid = fork();
-        if (pid<0){
-            perror("fork");
-            close(s);
-            return;
+        if (execute_task(&task) < 0) {
+            // TODO: Free the task on execution failure as part of resource cleanup.
+            break;
         }
 
-        // ************* PROCESO HIJO
-        if(pid == 0){ 
-            close(pipefd[1]); // Cierro el Pipe de Escritura
-
-            // ************* REDIRIJO LA ENTRADA ESTANDAR AL PIPE DE LECTURA
-            dup2(pipefd[0], STDIN_FILENO);
-            close(pipefd[0]);
-
-            // ************* REDIRIJO LA SALIDA ESTANDAR A LA RUTA DEL FICHERO DE SALIDA QUE VOY A GENERAR (LA CONSTRUIDA ANTES)
-            int fd_salida = open(ruta_nuevo_fich, O_WRONLY | O_CREAT | O_TRUNC, 0666);
-            if(fd_salida < 0) perror("open ruta_nuevo_fich (fichero a crear en la salida)");
-            dup2(fd_salida, STDOUT_FILENO);
-            close(fd_salida);
-
-
-            
-            // ************* HAGO EXECVP() PARA EJECUTAR EL PROGRAMA QUE ME HAN DICHO CON SUS ARGUMENTOS
-            execvp(task.arguments[0], task.arguments);
-
-            // si execvp() falla
-            perror("execvp");
-            exit(1);
+        // Preserve the existing one-byte acknowledgment after the execution step.
+        // TODO: Handle interrupted writes and SIGPIPE on client disconnect; transport
+        // hardening is deferred alongside execution-result validation.
+        char acknowledgment = 'K';
+        if (write(s, &acknowledgment, sizeof(acknowledgment)) != sizeof(acknowledgment)) {
+            perror("[WORKER] Could not send task acknowledgment");
+        } else {
+            printf("[WORKER] Task acknowledgment sent: input=%s; block=%d.\n",
+                   task.input_file, task.block_index);
         }
-
-        // ************* PROCESO PADRE
-        close(pipefd[0]); // Cierro el Pipe de Lectura
-
-        // ************* ABRO EL FICHERO DE ENTRADA
-        int fd_fich_entrada = open(task.input_file, O_RDONLY);
-
-        // ************* CREO EL OFFSET, QUE CONTIENE EL PUNTO DE COMIENZO DEL BLOQUE A TRATAR
-        // ************* LO USARE PARA UBICARLO EN EL FICHERO Y MANDAR DESDE ESE PUNTO EL TAMANO DE BLOQUE (mandando asi el bloque pedido)
-        off_t offset = (off_t) task.block_index * task.block_size;
-        printf("Creado el OFFSET = %ld\n\n", offset);
-
-        // ************* BUCLE WHILE DE ENCARGARSE DE ENVIAR POR LA TUBERIA TODOS LOS BYTES DEL BLOQUE
-        // ************* (si en el primer envio no se mandan todos, regresa reiteradamente hasta mandar todos, hasta que no queda ni uno)
-        int bytes_left = task.block_size;
-        int bytes_sended;
-        while(bytes_left > 0){
-            // ************* MANDO DIRECTAMENTE AL PIPE EL BLOQUE DEL FICHERO DE ENTRADA
-            bytes_sended = sendfile(pipefd[1], fd_fich_entrada, &offset, bytes_left);
-            // en caso de volver al bucle, el offset se actuliza en tiempo real en cada llamada a sendfile()
-            if (bytes_sended < 0) {
-                perror("error en el sendfile() mandando el Bloque del Fichero por el Pipe");
-                break;
-            }
-            if (bytes_sended == 0) {
-                break; // Fin del fichero.
-            }
-
-            bytes_left = bytes_left - bytes_sended;
-        }
-
-        // ************* BLOQUE ENTERO DEL FICHERO DE ENTRADA MANDADO AL HIJO
-        close(fd_fich_entrada); // Cierro el Fichero de Entrada
-        close(pipefd[1]); // Cierro el Pipe de Escritura
-
-
-        // ************* HAGO WAIT() PARA ESPERAR POR EL HIJO
-        wait(NULL);
-
-        // ************* YA HA TERMINADO EL HIJO
-        // ************* ENVIO RESPUESTA AL MAESTRO - TAREA COMPLETADA CON EXITO
-        char ok= 'K';
-        if (write(s, &ok, sizeof(char))!=sizeof(char)) {
-        perror("error en write de la respuesta de OK al Maestro (Tarea completada con exito)");
-        }
-
-        // ************* HASTA AQUI FUE LA EJECUCION DEL PROGRAMA MANDADO POR EL MAESTRO
-        // ********************************************************************
 
         // ************* LIBERO MEMORIA
         // TODO: Free the argument strings and array after execution; they currently leak.
