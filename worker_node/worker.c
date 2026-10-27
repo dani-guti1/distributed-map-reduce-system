@@ -19,175 +19,119 @@
 
 
 
-void imprimir(char **array_de_strings, int tamano_array){
-    printf("[ ");
-    for(int i=0; i < tamano_array-1; i++){
-        printf("\"%s\", ", array_de_strings[i]);
+// ********************************************************************
+// ************* TASK RECEPTION
+
+// A task owns its received strings and argument array. arguments[0] aliases program.
+struct task_request {
+    char *program;
+    char *input_file;
+    char *output_directory;
+    int block_size;
+    int block_index;
+    int argument_count;
+    char **arguments;
+};
+
+// Return 0 after receiving the field, or -1 if the connection cannot supply it.
+// The caller retains ownership of the socket.
+static int receive_task_integer(int client_socket, int *value, const char *field_name) {
+    // TODO: Handle interrupted/short reads explicitly; MSG_WAITALL can return early.
+    // Retain the existing single-recv behavior until transport fixes are approved.
+    ssize_t received_bytes = recv(client_socket, value, sizeof(*value), MSG_WAITALL);
+    if (received_bytes != sizeof(*value)) {
+        if (received_bytes < 0) {
+            fprintf(stderr, "[WORKER] Could not receive %s: %s.\n",
+                    field_name, strerror(errno));
+        } else {
+            printf("[WORKER] Client disconnected while receiving %s (%zd/%zu bytes).\n",
+                   field_name, received_bytes, sizeof(*value));
+        }
+        return -1;
     }
-    printf("\"%s\" ]\n", array_de_strings[tamano_array-1]);
+
+    *value = ntohl(*value);
+    return 0;
 }
 
+// Each string is preceded by its byte length, including the terminating NULL.
+// Allocated storage belongs to the task, even if receiving its contents fails.
+static int receive_task_string(int client_socket, char **value, const char *field_name) {
+    int string_length;
+    if (receive_task_integer(client_socket, &string_length, field_name) < 0) {
+        return -1;
+    }
 
-
-// Atiendo las peticiones de una conexión y comparto el contador (el contador para simular caída) entre conexiones.
-void connection_handler(int s, int *peticiones_hasta_caida, int parametro_caida){
-    int res;
-    // ************* WHILE DE RECIBO Y EJECUCION DE TAREAS
-    while(1){
-        printf("TAREA RECIBIDA!\n");
-        // ********************************************************************
-        // ************* AHORA LO QUE RECIBO DEL MAESTRO
-        // ************* (LA INFORMACION DE LA TAREA A REALIZAR)
-
-        // ************************ RECIBO DEL MAESTRO EL NOMBRE DEL PROGRAMA ***********************************
-        // ************* RECIBO LA LONGITUD DEL STRING QUE VOY A RECIBIR
-        int len_program;
-        if ((res=recv(s, &len_program, sizeof(int), MSG_WAITALL))!=sizeof(int)) {
-            if(res == 0) printf("Cliente desconectado. Tareas finalizadas.\n"); break; // el cliente se ha desconectado. Me salgo del bucle while de recibo y ejecucion de tareas, ya han finalizado.
-            perror("error en recv de la LONGITUD de un String. El String que contiene el PROGRAMA");
-            return;
+    // TODO: Validate length limits, allocation success and the terminating NULL before
+    // using untrusted strings; input hardening is outside this structural increment.
+    *value = malloc(string_length);
+    // TODO: Handle interrupted/short string reads along with the integer transport fix.
+    ssize_t received_bytes = recv(client_socket, *value, string_length, MSG_WAITALL);
+    if (received_bytes != string_length) {
+        if (received_bytes < 0) {
+            fprintf(stderr, "[WORKER] Could not receive %s contents: %s.\n",
+                    field_name, strerror(errno));
+        } else {
+            printf("[WORKER] Client disconnected while receiving %s contents (%zd/%d bytes).\n",
+                   field_name, received_bytes, string_length);
         }
-        len_program = ntohl(len_program);
-        // ************* RECIBO EL NOMBRE DEL PROGRAMA (el string)
-        char *program= malloc(len_program);
-        if ((res=recv(s, program, len_program, MSG_WAITALL))!=len_program) {
-            if(res == 0) printf("Cliente desconectado. Tareas finalizadas.\n"); break; // el cliente se ha desconectado. Me salgo del bucle while de recibo y ejecucion de tareas, ya han finalizado.
-            perror("error en recv del STRING. El String que contiene el PROGRAMA");
-            return;
+        return -1;
+    }
+
+    printf("[WORKER] Received %s: %s.\n", field_name, *value);
+    return 0;
+}
+
+// Receive one task in the client's wire order; return 0 only when all fields arrive.
+// The handler owns the task's memory and closes the connection on failure.
+static int receive_task(int client_socket, struct task_request *task) {
+    if (receive_task_string(client_socket, &task->program, "program") < 0 ||
+        receive_task_string(client_socket, &task->input_file, "input file") < 0 ||
+        receive_task_string(client_socket, &task->output_directory, "output directory") < 0) {
+        return -1;
+    }
+
+    if (receive_task_integer(client_socket, &task->block_size, "block size") < 0 ||
+        receive_task_integer(client_socket, &task->block_index, "block index") < 0 ||
+        receive_task_integer(client_socket, &task->argument_count, "argument count") < 0) {
+        return -1;
+    }
+
+    // TODO: Validate block values and argument count, including allocation overflow
+    // and failure; malformed requests remain outside this structural increment.
+    // execvp requires the program at index 0 and a NULL after the last argument.
+    // por qué el +2?
+    task->arguments = malloc((task->argument_count + 2) * sizeof(char *));
+    task->arguments[0] = task->program;
+    task->arguments[task->argument_count + 1] = NULL;
+
+    for (int argument_index = 0; argument_index < task->argument_count; argument_index++) {
+        printf("[WORKER] Receiving argument %d of %d.\n",
+               argument_index + 1, task->argument_count);
+        if (receive_task_string(client_socket, &task->arguments[argument_index + 1],
+                                "program argument") < 0) {
+            return -1;
         }
-        printf("Recibido el Nombre del Programa:\t%s\n", program);
-        // ******************************************************************************************************
+    }
 
+    printf("[WORKER] Task received: input=%s; block=%d; block size=%d; arguments=%d.\n",
+           task->input_file, task->block_index, task->block_size, task->argument_count);
+    return 0;
+}
 
+// ************* END OF TASK RECEPTION
+// ********************************************************************
 
-        // ************************ RECIBO DEL MAESTRO EL NOMBRE DEL FICHERO DE ENTRADA *************************
-        // ************* RECIBO LA LONGITUD DEL STRING QUE VOY A RECIBIR
-        int len_input_file;
-        if ((res=recv(s, &len_input_file, sizeof(int), MSG_WAITALL))!=sizeof(int)) {
-            if(res == 0) printf("Cliente desconectado. Tareas finalizadas.\n"); break; // el cliente se ha desconectado. Me salgo del bucle while de recibo y ejecucion de tareas, ya han finalizado.
-            perror("error en recv de la LONGITUD de un String. El String que contiene el INPUT FILE");
-            return;
+// The failure counter is shared across connections and advances only for complete tasks.
+void connection_handler(int s, int *peticiones_hasta_caida, int parametro_caida) {
+    while (1) {
+        struct task_request task = {0};
+        printf("[WORKER] Waiting for a task from the connected client.\n");
+        if (receive_task(s, &task) < 0) {
+            // TODO: Release partially received task data before closing the connection;
+            // the existing leak is retained pending a separate resource-cleanup increment.
+            break;
         }
-        len_input_file = ntohl(len_input_file);
-        // ************* RECIBO EL NOMBRE DEL FICHERO DE ENTRADA (el string)
-        char *input_file = malloc(len_input_file);
-        if ((res=recv(s, input_file, len_input_file, MSG_WAITALL))!=len_input_file) {
-            if(res == 0) printf("Cliente desconectado. Tareas finalizadas.\n"); break; // el cliente se ha desconectado. Me salgo del bucle while de recibo y ejecucion de tareas, ya han finalizado.
-            perror("error en recv del STRING. El String que contiene el INPUT FILE");
-            return;
-        }
-        printf("Recibido el Fichero de Entrada:\t\t%s\n", input_file);
-        // ******************************************************************************************************
-
-
-
-        // ************************ RECIBO DEL MAESTRO EL NOMBRE DEL DIRECTORIO DE SALIDA ***********************
-        // ************* RECIBO LA LONGITUD DEL STRING QUE VOY A RECIBIR
-        int len_output_dir;
-        if ((res=recv(s, &len_output_dir, sizeof(int), MSG_WAITALL))!=sizeof(int)) {
-            if(res == 0) printf("Cliente desconectado. Tareas finalizadas.\n"); break; // el cliente se ha desconectado. Me salgo del bucle while de recibo y ejecucion de tareas, ya han finalizado.
-            perror("error en recv de la LONGITUD de un String. El String que contiene el OUTPUT DIRECTORY");
-            return;
-        }
-        len_output_dir = ntohl(len_output_dir);
-        // ************* RECIBO EL NOMBRE DEL DIRECTORIO DE SALIDA (el string)
-        char *output_dir = malloc(len_output_dir);
-        if ((res=recv(s, output_dir, len_output_dir, MSG_WAITALL))!=len_output_dir) {
-            if(res == 0) printf("Cliente desconectado. Tareas finalizadas.\n"); break; // el cliente se ha desconectado. Me salgo del bucle while de recibo y ejecucion de tareas, ya han finalizado.
-            perror("error en recv del STRING. El String que contiene el OUTPUT DIRECTORY");
-            return;
-        }
-        printf("Recibido el Directorio de Salida:\t%s\n", output_dir);
-        // ******************************************************************************************************
-
-
-
-        // ************* RECIBO EL TAMANO DE BLOQUE *************************************************************
-        int blocksize;
-        if ((res=recv(s, &blocksize, sizeof(int), MSG_WAITALL))!=sizeof(int)) {
-            if(res == 0) printf("Cliente desconectado. Tareas finalizadas.\n"); break; // el cliente se ha desconectado. Me salgo del bucle while de recibo y ejecucion de tareas, ya han finalizado.
-            perror("error en recv de el TAMANO DE BLOQUE");
-            return;
-        }
-        blocksize = ntohl(blocksize); // paso a formato de mi maquina
-        printf("Recibido el Tamano de Bloque:\t\t%d\n", blocksize);
-        // ******************************************************************************************************
-
-
-
-        // ************* RECIBO EL NUMERO DE BLOQUE *************************************************************
-        int num_bloque;
-        if ((res=recv(s, &num_bloque, sizeof(int), MSG_WAITALL))!=sizeof(int)) {
-            if(res == 0) printf("Cliente desconectado. Tareas finalizadas.\n"); break; // el cliente se ha desconectado. Me salgo del bucle while de recibo y ejecucion de tareas, ya han finalizado.
-            perror("error en recv de el NUMERO DE BLOQUE");
-            return;
-        }
-        num_bloque = ntohl(num_bloque); // paso a formato de mi maquina  
-        printf("Recibido el Numero de Bloque:\t\t%d\n", num_bloque);
-        // ******************************************************************************************************
-
-
-
-        // ************* RECIBO EL NUMERO DE ARGUMENTOS DE PROGRAM **********************************************
-        int argc_program;
-        if ((res=recv(s, &argc_program, sizeof(int), MSG_WAITALL))!=sizeof(int)) {
-            if(res == 0) printf("Cliente desconectado. Tareas finalizadas.\n"); break; // el cliente se ha desconectado. Me salgo del bucle while de recibo y ejecucion de tareas, ya han finalizado.
-            perror("error en recv de el TAMANO DE BLOQUE");
-            return;
-        }
-        argc_program = ntohl(argc_program); // paso a formato de mi maquina
-        printf("Recibido el Numero de Argumentos:\t%d\n", argc_program);
-        // ******************************************************************************************************
-
-
-
-        // ************* CONSTRUYO EL ARRAY QUE PASARE A execvp()
-        // ************* CON EL NOMBRE DEL PROGRAMA AL INICIO Y NULL AL FINAL
-        char **argv_program = malloc((argc_program + 2) * sizeof(char *));
-        argv_program[0] = program;
-        argv_program[argc_program + 1] = NULL;
-
-
-
-        // ************* BUCLE DE RECIBIR LOS ARGUMENTOS DE PROGRAM *********************************************
-        for(int i=0; i < argc_program; i++){
-            // ************* RECIBO LA LONGITUD DEL STRING QUE VOY A RECIBIR
-            int len_argumento;
-            if ((res=recv(s, &len_argumento, sizeof(int), MSG_WAITALL))!=sizeof(int)) {
-                // Una petición incompleta no debe consumir el contador de caídas.
-                if(res == 0) printf("Cliente desconectado. Peticion incompleta en RECIBO DE LONGITUD DE ARGUMENTO.\n");
-                else perror("error en recv de la LONGITUD del ARGUMENTO");
-                close(s);
-                return;
-            }
-            len_argumento = ntohl(len_argumento); // paso a formato de mi maquina
-
-            // ************* RECIBO EL NOMBRE DEL ARGUMENTO (el string)
-            char *argumento= malloc(len_argumento);
-            if ((res=recv(s, argumento, len_argumento, MSG_WAITALL))!=len_argumento) {
-                // No simulo la recepción de una tarea hasta tener todos sus datos.
-                if(res == 0) printf("Cliente desconectado. Peticion incompleta en RECIBO DE STRING DE ARGUMENTO.\n");
-                else perror("error en recv del STRING del ARGUMENTO");
-                close(s);
-                return;
-            }
-            printf("Recibido el Argumento %d:\t\t%s\n", i+1, argumento);
-
-            // ************* METO EL ARGUMENTO EN EL ARRAY 
-            argv_program[1 + i] = argumento;
-            // ******************************************************************************************************
-        }
-        // ******************************************************************************************************
-
-
-        // ************* IMPRIMO EL ARRAY QUE HE CONSTRUIDO
-        printf("El array de argumentos es: \t\t");
-        imprimir(argv_program, argc_program+2);
-
-        // ************* HASTA AQUI FUE LO QUE LE RECIBO DEL MAESTRO
-        // ************* (LA INFORMACION DE LA TAREA A REALIZAR)
-        // ********************************************************************
-
 
         // ********************************************************************
         // ************* SIMULO LA CAIDA TRAS RECIBIR UNA PETICION COMPLETA
@@ -196,7 +140,7 @@ void connection_handler(int s, int *peticiones_hasta_caida, int parametro_caida)
             // Descuento la petición antes de crear su salida o ejecutar el programa.
             (*peticiones_hasta_caida)--;
             if (*peticiones_hasta_caida == 0) {
-                printf("\n[WORKER] WORKER CAÍDO ANTES DE PROCESAR LA PETICION %d (PARAMETRO DE CAIDA: %d). CLIENTE CONECTADO Y TODOS LOS DATOS RECIBIDOS. FICHERO: %s; BLOQUE: %d. PETICIONES ANTERIORES COMPLETADAS: %d. ESTA TAREA NO SE PROCESA. SALIDA: EXIT(1).\n", parametro_caida, parametro_caida, input_file, num_bloque, parametro_caida - 1);
+                printf("\n[WORKER] WORKER CAÍDO ANTES DE PROCESAR LA PETICION %d (PARAMETRO DE CAIDA: %d). CLIENTE CONECTADO Y TODOS LOS DATOS RECIBIDOS. FICHERO: %s; BLOQUE: %d. PETICIONES ANTERIORES COMPLETADAS: %d. ESTA TAREA NO SE PROCESA. SALIDA: EXIT(1).\n", parametro_caida, parametro_caida, task.input_file, task.block_index, parametro_caida - 1);
                 exit(1);
             }
             printf("[WORKER] PETICION COMPLETA RECIBIDA. PROCESO ESTA TAREA; LA CAIDA OCURRIRA TRAS RECIBIR %d PETICIONES MAS.\n", *peticiones_hasta_caida);
@@ -204,20 +148,20 @@ void connection_handler(int s, int *peticiones_hasta_caida, int parametro_caida)
         // ************* HASTA AQUI LA COMPROBACION DE CAIDA POR PETICIONES
         // ********************************************************************
 
-        printf("procesando bloque %d\n", num_bloque);
+        printf("procesando bloque %d\n", task.block_index);
 
 
         // ********************************************************************
         // ************* AQUI CONSTRUYO LA RUTA DEL FICHERO DE SALIDA QUE VOY A GENERAR
         // ************* CON SU NUMERO DE BLOQUE EN EL NOMBRE
         // Busco la última barra para separar el directorio del nombre del fichero.
-        // Conservo input_file intacto: después lo usaré para abrir la entrada.
-        const char *nombre_fich = strrchr(input_file, '/');
+        // Conservo task.input_file intacto: después lo usaré para abrir la entrada.
+        const char *nombre_fich = strrchr(task.input_file, '/');
         // Sin barra, la ruta recibida ya es el nombre del fichero.
-        nombre_fich = nombre_fich ? nombre_fich + 1 : input_file;
-        int long_a_construir = strlen(output_dir) + strlen(nombre_fich) + 8; // sumo 8 para el /, el -, el 00000, y el \0 del final
+        nombre_fich = nombre_fich ? nombre_fich + 1 : task.input_file;
+        int long_a_construir = strlen(task.output_directory) + strlen(nombre_fich) + 8; // sumo 8 para el /, el -, el 00000, y el \0 del final
         char ruta_nuevo_fich[long_a_construir];
-        snprintf(ruta_nuevo_fich, long_a_construir, "%s/%s-%05d", output_dir, nombre_fich, num_bloque);
+        snprintf(ruta_nuevo_fich, long_a_construir, "%s/%s-%05d", task.output_directory, nombre_fich, task.block_index);
         printf("El nombre del fichero de salida a crear es: %s\n", ruta_nuevo_fich);
 
         // ************* HASTA AQUI FUE LA CONSTRUCCION DE LA RUTA DEL FICHERO DE SALIDA QUE VOY A GENERAR
@@ -261,7 +205,7 @@ void connection_handler(int s, int *peticiones_hasta_caida, int parametro_caida)
 
             
             // ************* HAGO EXECVP() PARA EJECUTAR EL PROGRAMA QUE ME HAN DICHO CON SUS ARGUMENTOS
-            execvp(argv_program[0], argv_program);
+            execvp(task.arguments[0], task.arguments);
 
             // si execvp() falla
             perror("execvp");
@@ -272,16 +216,16 @@ void connection_handler(int s, int *peticiones_hasta_caida, int parametro_caida)
         close(pipefd[0]); // Cierro el Pipe de Lectura
 
         // ************* ABRO EL FICHERO DE ENTRADA
-        int fd_fich_entrada = open(input_file, O_RDONLY);
+        int fd_fich_entrada = open(task.input_file, O_RDONLY);
 
         // ************* CREO EL OFFSET, QUE CONTIENE EL PUNTO DE COMIENZO DEL BLOQUE A TRATAR
         // ************* LO USARE PARA UBICARLO EN EL FICHERO Y MANDAR DESDE ESE PUNTO EL TAMANO DE BLOQUE (mandando asi el bloque pedido)
-        off_t offset = (off_t) num_bloque * blocksize;
+        off_t offset = (off_t) task.block_index * task.block_size;
         printf("Creado el OFFSET = %ld\n\n", offset);
 
         // ************* BUCLE WHILE DE ENCARGARSE DE ENVIAR POR LA TUBERIA TODOS LOS BYTES DEL BLOQUE
         // ************* (si en el primer envio no se mandan todos, regresa reiteradamente hasta mandar todos, hasta que no queda ni uno)
-        int bytes_left = blocksize;
+        int bytes_left = task.block_size;
         int bytes_sended;
         while(bytes_left > 0){
             // ************* MANDO DIRECTAMENTE AL PIPE EL BLOQUE DEL FICHERO DE ENTRADA
@@ -317,9 +261,11 @@ void connection_handler(int s, int *peticiones_hasta_caida, int parametro_caida)
         // ********************************************************************
 
         // ************* LIBERO MEMORIA
-        free(program);
-        free(input_file);
-        free(output_dir);
+        // TODO: Free the argument strings and array after execution; they currently leak.
+        // Resource cleanup changes are deferred to a separate increment.
+        free(task.program);
+        free(task.input_file);
+        free(task.output_directory);
     }
 
     // ************* CIERRO EL SOCKET CON EL MAESTRO
