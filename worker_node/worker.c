@@ -440,7 +440,6 @@ int main(int argc, char *argv[]) {
     }
 
 
-    // ********************************************************************
     // ************* CLIENT ACCEPT LOOP
     while (1) {
         client_address_size = sizeof(client_address);
