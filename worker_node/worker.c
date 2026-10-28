@@ -17,8 +17,6 @@
 #include <errno.h>
 #include <limits.h>
 
-
-
 // ********************************************************************
 // ************* TASK RECEPTION
 
@@ -54,7 +52,7 @@ static int receive_task_integer(int client_socket, int *value, const char *field
     return 0;
 }
 
-// Each string is preceded by its byte length, including the terminating NULL.
+// Each string is preceded by its byte length, including the terminating NUL.
 // Allocated storage belongs to the task, even if receiving its contents fails.
 static int receive_task_string(int client_socket, char **value, const char *field_name) {
     int string_length;
@@ -62,7 +60,7 @@ static int receive_task_string(int client_socket, char **value, const char *fiel
         return -1;
     }
 
-    // TODO: Validate length limits, allocation success and the terminating NULL before
+    // TODO: Validate length limits, allocation success and the terminating NUL before
     // using untrusted strings; input hardening is outside this structural increment.
     *value = malloc(string_length);
     // TODO: Handle interrupted/short string reads along with the integer transport fix.
@@ -100,7 +98,7 @@ static int receive_task(int client_socket, struct task_request *task) {
     // TODO: Validate block values and argument count, including allocation overflow
     // and failure; malformed requests remain outside this structural increment.
     // execvp requires the program at index 0 and a NULL after the last argument.
-    // por qué el +2?
+    // The two extra slots hold the program name and the final NULL pointer.
     task->arguments = malloc((task->argument_count + 2) * sizeof(char *));
     task->arguments[0] = task->program;
     task->arguments[task->argument_count + 1] = NULL;
@@ -165,7 +163,7 @@ static void stream_task_block(const struct task_request *task, int pipe_write_de
     // shorter than block_size, so reaching EOF also ends the transfer.
     while (bytes_remaining > 0) {
         int bytes_sent = sendfile(pipe_write_descriptor, input_descriptor,
-                                  &input_offset, bytes_remaining);
+                                 &input_offset, bytes_remaining);
         if (bytes_sent < 0) {
             // TODO: Handle EINTR and SIGPIPE when the child stops reading; robust
             // transfer recovery is deferred to an error-handling increment.
@@ -232,8 +230,8 @@ static int execute_task(const struct task_request *task) {
 // This function intentionally terminates the worker when the limit is reached.
 // This is the single function that keeps track of the number of tasks to failure.
 static void simulate_failure_before_task(const struct task_request *task,
-                                         int *requests_until_failure,
-                                         int failure_request_number) {
+                                        int *requests_until_failure,
+                                        int failure_request_number) {
     // -1 disables simulation; 0 is handled before accept in main.
     if (*requests_until_failure <= 0) {
         return;
@@ -256,8 +254,12 @@ static void simulate_failure_before_task(const struct task_request *task,
 // ************* END OF FAILURE SIMULATION AFTER TASK RECEPTION
 // ********************************************************************
 
+// ********************************************************************
+// ************* CLIENT CONNECTION HANDLING
+
 // The failure counter is shared across connections and advances only for complete tasks.
-void connection_handler(int client_socket, int *requests_until_failure, int failure_request_number) {
+void connection_handler(int client_socket, int *requests_until_failure,
+                        int failure_request_number) {
     while (1) {
         struct task_request task = {0};
         printf("[WORKER] Waiting for a task from the connected client.\n");
@@ -279,14 +281,15 @@ void connection_handler(int client_socket, int *requests_until_failure, int fail
         // TODO: Handle interrupted writes and SIGPIPE on client disconnect; transport
         // hardening is deferred alongside execution-result validation.
         char acknowledgment = 'K';
-        if (write(client_socket, &acknowledgment, sizeof(acknowledgment)) != sizeof(acknowledgment)) {
+        if (write(client_socket, &acknowledgment, sizeof(acknowledgment)) !=
+            sizeof(acknowledgment)) {
             perror("[WORKER] Could not send task acknowledgment");
         } else {
             printf("[WORKER] Task acknowledgment sent: input=%s; block=%d.\n",
                    task.input_file, task.block_index);
         }
 
-        // ************* LIBERO MEMORIA
+        // Release the task paths owned by this handler.
         // TODO: Free the argument strings and array after execution; they currently leak.
         // Resource cleanup changes are deferred to a separate increment.
         free(task.program);
@@ -294,18 +297,13 @@ void connection_handler(int client_socket, int *requests_until_failure, int fail
         free(task.output_directory);
     }
 
-    // ************* CIERRO EL SOCKET CON EL MAESTRO
+    // The handler owns the accepted client socket.
     close(client_socket);
-    printf("conexión del cliente cerrada\n\n");
-    printf("************************************************************************\n\n");
+    printf("[WORKER] Client connection closed.\n");
 }
 
-
-
-
-
-
-
+// ************* END OF CLIENT CONNECTION HANDLING
+// ********************************************************************
 
 
 // ********************************************************************
@@ -316,10 +314,10 @@ void connection_handler(int client_socket, int *requests_until_failure, int fail
 static int configure_failure_simulation(const char *argument, int *requests_until_failure) {
     *requests_until_failure = -1;
     if (argument != NULL) {
-        char *end;
+        char *parse_end;
         errno = 0;
-        long request_limit = strtol(argument, &end, 10);
-        if (errno == ERANGE || end == argument || *end != '\0' ||
+        long request_limit = strtol(argument, &parse_end, 10);
+        if (errno == ERANGE || parse_end == argument || *parse_end != '\0' ||
             request_limit < 0 || request_limit > INT_MAX) {
             fprintf(stderr, "[WORKER] requests_until_failure must be an integer between 0 and %d.\n",
                     INT_MAX);
@@ -353,9 +351,9 @@ static void simulate_failure_before_accept(int requests_until_failure) {
 // ********************************************************************
 
 int main(int argc, char *argv[]) {
-
     if (argc != 3 && argc != 4) {
-        fprintf(stderr, "[WORKER] Usage: %s manager_host manager_port [requests_until_failure]\n", argv[0]);
+        fprintf(stderr, "[WORKER] Usage: %s manager_host manager_port "
+                "[requests_until_failure]\n", argv[0]);
         return 1;
     }
 
@@ -368,91 +366,84 @@ int main(int argc, char *argv[]) {
     // Preserve the original limit for diagnostics as the countdown decreases.
     int failure_request_number = requests_until_failure;
 
-    int s, s_conec, s_manager;
-    unsigned int addr_size;
-    struct sockaddr_in clnt_addr;
-    unsigned short puerto_serv;
-    char id = 'W';
-    char ok;
-    
+    int listening_socket, client_socket, manager_socket;
+    unsigned int client_address_size;
+    struct sockaddr_in client_address;
+    unsigned short worker_port_network_order;
+    char worker_identifier = 'W';
+    char registration_reply;
 
-
-    // ********************************************************************
-    // ************* CREO EL SOCKET SERVIDOR (al que se conectaran los Maestros para enviarle tareas)
-    // ************* y lo preparo para aceptar conexiones
-    // ************* (Ademas, el SO elige el puerto y devuelve el puerto elegido en formato red)
-    if ((s=create_socket_srv(0, &puerto_serv)) < 0) return 1;
-
-    // ************* IMPRIMO EL PUERTO ASIGNADO. Para depurar.
-    printf("Puerto asignado (formato de red) %hu\n", puerto_serv);
-
-    // ************* HASTA AQUI FUE LA OPERACION DE CREAR EL SOCKET Y PUERTO SERVIDOR
-    // ************* (al que se conectaran los Maestros para enviarme tareas)
+    // ************* TASK LISTENER SETUP
+    // Port 0 lets the OS choose a port. The helper returns it in network byte order.
+    if ((listening_socket = create_socket_srv(0, &worker_port_network_order)) < 0) {
+        return 1;
+    }
+    printf("[WORKER] Task listener created; assigned port (network byte order)=%hu.\n",
+           worker_port_network_order);
     // ********************************************************************
 
-
-
-
-
     // ********************************************************************
-    // ************* ME DOY DE ALTA CON EL MANAGER
-
-    // ************* CREO EL SOCKET CLIENTE QUE SE VA A CONECTAR AL MANAGER
-    // ************* y lo CONECTO
-    if ((s_manager=create_socket_cln_by_name(argv[1], argv[2]))<0) return 1;
-
-
-    // ************* ENVIO AL MANAGER LA PETICION DE DARME DE ALTA 
-    // ************* que se identifica con el IDENTIFICADOR 'W' (por ser Trabajador)
-    if (write(s_manager, &id, sizeof(char))<0) {
-        perror("error en write del ID de Trabajador (W)"); close(s_manager); return 1;
+    // ************* MANAGER REGISTRATION
+    // TODO: Close the listener on registration failure in a resource-cleanup
+    // increment; this formatting pass preserves the existing error paths.
+    if ((manager_socket = create_socket_cln_by_name(argv[1], argv[2])) < 0) {
+        return 1;
     }
 
-    // ************* ENVIO AL MANAGER EL PUERTO DE SERVIDOR MIO (al que se conectaran los Maestros para enviarme tareas)
-    // ************* (en formato red)
-    if (write(s_manager, &puerto_serv, sizeof(unsigned short))<0) {
-        perror("error en write del Puerto de Servidor (en formato red) del trabajador"); close(s_manager); return 1;
+    // The registration protocol sends 'W', then the task port in network byte order.
+    // TODO: Check complete writes and handle EINTR/SIGPIPE; transport fixes are
+    // deferred so this consistency pass does not change registration behavior.
+    if (write(manager_socket, &worker_identifier, sizeof(char)) < 0) {
+        perror("[WORKER] Could not send worker registration identifier");
+        close(manager_socket);
+        return 1;
+    }
+    if (write(manager_socket, &worker_port_network_order, sizeof(unsigned short)) < 0) {
+        perror("[WORKER] Could not send worker task port");
+        close(manager_socket);
+        return 1;
     }
 
-    // ************* ESPERO A RECIBIR LA RESPUESTA DEL MANAGER
-    // ************* un caracter 'K' que se refiere a OK (operacion de Dada de Alta: Exitosa)
-    if (recv(s_manager, &ok, sizeof(char), MSG_WAITALL) != sizeof(char)) {
-        perror("error en recv la respuesta de confirmacion del Manager"); close(s_manager); return 1;
+    // TODO: Distinguish EOF/short reads from recv errors and handle interruption;
+    // perror can report stale errno here. Receive error handling is deferred.
+    if (recv(manager_socket, &registration_reply, sizeof(char), MSG_WAITALL) != sizeof(char)) {
+        perror("[WORKER] Could not receive manager registration reply");
+        close(manager_socket);
+        return 1;
     }
-
-    // ************* AL RECIBIR EL OK CIERRO MI SOCKET CLIENTE, EL QUE ESTABA CONECTADO CON EL MANAGER
-    if(ok == 'K'){
-        close(s_manager);
-        printf("conexión con el Manager cerrada\n\n");
+    if (registration_reply == 'K') {
+        close(manager_socket);
+        printf("[WORKER] Registration confirmed; manager connection closed.\n");
+    } else {
+        // TODO: Report the unexpected reply without errno in the diagnostics fix;
+        // the current perror behavior is retained in this formatting pass.
+        perror("[WORKER] Unexpected manager registration reply; expected K");
+        close(manager_socket);
+        return 1;
     }
-    else{
-        perror("error en el caracter recibido por el Manager, no es OK (K)"); close(s_manager); return 1;
-    }
-
-    // ************* HASTA AQUI FUE LA OPERACION DE DARME DE ALTA CON EL MANAGER
+    // ************* END OF MANAGER REGISTRATION
     // ********************************************************************
 
 
-
-
-
     // ********************************************************************
-    // ************* AHORA ESPERO A QUE SE CONECTE UN MAESTRO Y ME MANDE TAREAS
-    while(1) {
-        addr_size=sizeof(clnt_addr);
+    // ************* CLIENT ACCEPT LOOP
+    while (1) {
+        client_address_size = sizeof(client_address);
         simulate_failure_before_accept(requests_until_failure);
-        // acepta la conexión
-        if ((s_conec=accept(s, (struct sockaddr *)&clnt_addr, &addr_size))<0){
-            perror("error en accept");
-            close(s);
+        // TODO: Retry accept on EINTR rather than stopping the worker; signal
+        // handling is deferred to an error-handling increment.
+        if ((client_socket = accept(listening_socket, (struct sockaddr *) &client_address,
+                                    &client_address_size)) < 0) {
+            perror("[WORKER] Could not accept client connection");
+            close(listening_socket);
             return 1;
         }
-        printf("conectado cliente con ip %s y puerto %u (formato red)\n",
-                inet_ntoa(clnt_addr.sin_addr), clnt_addr.sin_port); // se escribe la ip en formato decimal y en formato de host, el puerto sí sigue en formato de red
-        connection_handler(s_conec, &requests_until_failure, failure_request_number);
+        printf("[WORKER] Client connected: address=%s; port (network byte order)=%u.\n",
+               inet_ntoa(client_address.sin_addr), client_address.sin_port);
+        connection_handler(client_socket, &requests_until_failure, failure_request_number);
     }
-    close(s); // cierra el socket general
+    // ********************************************************************
+
+    close(listening_socket);
     return 0;
 }
-
-
