@@ -189,7 +189,7 @@ static int send_all(int socket, const void *data, size_t length) {
 // Centralizo el envío para usarlo tanto con tareas nuevas como pendientes.
 static int send_task(int s_trabajador, const char *program, const char *input_file,
                      const char *output_dir, int blocksize, int local_block,
-                     int argc_program, char **argv) {
+                     int argc_program, char **program_arguments) {
     // ************************ ENVIO AL TRABAJADOR EL NOMBRE DEL PROGRAMA ****************************
     // ************* ENVIO AL TRABAJADOR LA LONGITUD DEL STRING QUE VA A RECIBIR
     int len_program = strlen(program) + 1; // para incluir el \n
@@ -273,14 +273,14 @@ static int send_task(int s_trabajador, const char *program, const char *input_fi
     for(int i=0; i < argc_program; i++){
         // ************************ ENVIO AL TRABAJADOR EL NOMBRE DEL ARGUMENTO ********************
         // ************* ENVIO AL TRABAJADOR LA LONGITUD DEL STRING QUE VA A RECIBIR
-        int len_argumento = strlen(argv[8+i]) + 1; // para incluir el \n
+        int len_argumento = strlen(program_arguments[i]) + 1; // Include the terminating NUL.
         len_argumento = htonl(len_argumento); // lo paso a formato red
         if (send_all(s_trabajador, &len_argumento, sizeof(int))<0) {
             perror("[Maestro] -conectado con Trabajador- Error en write de la LONGITUD del String que va a mandar. El String que contiene el ARGUMENTO"); return -1;
         }
         // ************* ENVIO AL TRABAJADOR EL NOMBRE DEL ARGUMENTO
         // no se usa & porque ya es un puntero
-        if (send_all(s_trabajador, argv[8+i], strlen(argv[8+i]) + 1)<0) {
+        if (send_all(s_trabajador, program_arguments[i], strlen(program_arguments[i]) + 1)<0) {
             perror("[Maestro] -conectado con Trabajador- Error en write del STRING que va a mandar. El String que contiene el ARGUMENTO"); return -1;
         }
         // *****************************************************************************************
@@ -292,53 +292,106 @@ static int send_task(int s_trabajador, const char *program, const char *input_fi
 // ************* HASTA AQUI EL ENVIO COMPLETO DE UNA TAREA
 // ********************************************************************
 
+// ********************************************************************
+// ************* COMMAND-LINE CONFIGURATION
+
+// Strings and the argument array borrow storage from argv for the whole run.
+// The configuration owns no allocations and does not require cleanup.
+struct map_config {
+    const char *manager_host;
+    const char *manager_port;
+    int worker_count;
+    int block_size;
+    const char *input_path;
+    int input_is_directory;
+    const char *output_directory;
+    const char *program_path;
+    int program_argument_count;
+    char **program_arguments;
+};
+
+// Preserve the existing type/access checks. Record the input type before
+// inspecting the output directory, so directory input keeps its own state.
+static int validate_map_paths(struct map_config *config) {
+    int is_regular_file, is_directory, is_readable, is_writable, is_executable;
+    int result = file_info(config->input_path, &is_regular_file, &is_directory,
+                           &is_readable, NULL, NULL, NULL);
+    if (result == -1 || (!is_regular_file && !is_directory) || !is_readable) {
+        fprintf(stderr, "[MAP] Invalid input path: %s.\n", config->input_path);
+        return -1;
+    }
+    config->input_is_directory = is_directory;
+
+    result = file_info(config->output_directory, NULL, &is_directory,
+                       NULL, &is_writable, NULL, NULL);
+    if (result == -1 || !is_directory || !is_writable) {
+        fprintf(stderr, "[MAP] Invalid output directory: %s.\n", config->output_directory);
+        return -1;
+    }
+
+    result = file_info(config->program_path, &is_regular_file, NULL,
+                       NULL, NULL, &is_executable, NULL);
+    if (result == -1 || !is_regular_file || !is_executable) {
+        fprintf(stderr, "[MAP] Invalid processing program: %s.\n", config->program_path);
+        return -1;
+    }
+    return 0;
+}
+
+// Return 0 for a usable configuration or -1 after reporting invalid arguments.
+// The caller must not use partially populated configuration on failure.
+static int parse_map_arguments(int argc, char *argv[], struct map_config *config) {
+    if (argc < 8) {
+        fprintf(stderr, "[MAP] Usage: %s manager_host manager_port worker_count "
+                "block_size input_path output_directory program [args...]\n", argv[0]);
+        return -1;
+    }
+
+    config->manager_host = argv[1];
+    config->manager_port = argv[2];
+    // TODO: Replace atoi with checked conversion to reject trailing text and
+    // out-of-range numbers; validation changes are deferred from this extraction.
+    config->worker_count = atoi(argv[3]);
+    config->block_size = atoi(argv[4]);
+    config->input_path = argv[5];
+    config->output_directory = argv[6];
+    config->program_path = argv[7];
+    // Arguments after the executable name belong to the processing program.
+    config->program_argument_count = argc - 8;
+    config->program_arguments = argv + 8;
+
+    if (config->worker_count < 1) {
+        fprintf(stderr, "[MAP] Invalid worker count: %s.\n", argv[3]);
+        return -1;
+    }
+    if (config->block_size < 1) {
+        fprintf(stderr, "[MAP] Invalid block size: %s.\n", argv[4]);
+        return -1;
+    }
+    return validate_map_paths(config);
+}
+
+// ************* END OF COMMAND-LINE CONFIGURATION
+// ********************************************************************
+
 int main(int argc, char *argv[]) {
-    if (argc<8) {
-        fprintf(stderr, "Usage: %s manager_host manager_port num_workers blocksize input_file output_dir program args...\n", argv[0]);
+    struct map_config config;
+    if (parse_map_arguments(argc, argv, &config) < 0) {
         return 1;
     }
-    // recogida de argumentos
-    int nworkers = atoi(argv[3]);
-    int blocksize = atoi(argv[4]);
-    char * input_file = argv[5];
-    char * output_dir = argv[6];
-    char * program = argv[7];
 
-    // verificación de argumentos
-    if (nworkers < 1) {
-        fprintf(stderr, "número de workers inválido\n"); return 1;
-    }
-    if (blocksize < 1) {
-        fprintf(stderr, "blocksize inválido\n"); return 1;
-    }
-    int res, is_dir, is_reg_file, is_readable, is_writable, is_executable;
-    size_t input_file_size;
-    res = file_info(input_file, &is_reg_file, &is_dir, &is_readable, NULL, NULL, &input_file_size);
-    if ((res == -1) || (!is_reg_file && !is_dir) || !is_readable) {
-        fprintf(stderr, "fichero de entrada inválido\n"); return 1;
-    }
-    // Guardo el tipo de entrada antes de reutilizar is_dir para validar la salida.
-    int input_is_dir = is_dir;
-    res = file_info(output_dir, NULL, &is_dir, NULL, &is_writable, NULL, NULL);
-    if ((res == -1) || !is_dir || !is_writable) {
-        fprintf(stderr, "directorio de salida inválido\n"); return 1;
-    }
-    res = file_info(program, &is_reg_file, NULL, NULL, NULL, &is_executable, NULL);
-    if ((res == -1) || !is_reg_file || !is_executable) {
-        fprintf(stderr, "programa inválido\n"); return 1;
-    }
+    // Keep scheduling state separate from the original command-line configuration.
+    int nworkers = config.worker_count;
+    const char *input_file = config.input_path;
+    int res;
 
-    // ************* CREO UNA VARIABLE QUE ES EL NUMERO DE ARGUMENTOS DE EL PROGRAMA
-    int argc_program = argc - 8;
-
-    
     // ********************************************************************
     // ************* PREPARO LOS FICHEROS Y EL NUMERO TOTAL DE TAREAS
     input_entry *files = NULL;
     size_t file_count = 0;
     int num_blocks = 0;
     // La misma lista sirve para una entrada individual o para un directorio.
-    if (collect_inputs(input_file, input_is_dir, blocksize,
+    if (collect_inputs(input_file, config.input_is_directory, config.block_size,
                        &files, &file_count, &num_blocks) < 0) {
         free_inputs(files, file_count);
         return 1;
@@ -356,7 +409,9 @@ int main(int argc, char *argv[]) {
     // ************* CREO EL SOCKET CLIENTE QUE SE VA A CONECTAR AL MANAGER
     // ************* y lo CONECTO
     int s_manager;
-    if ((s_manager=create_socket_cln_by_name(argv[1], argv[2]))<0) return 1;
+    if ((s_manager = create_socket_cln_by_name(config.manager_host, config.manager_port)) < 0) {
+        return 1;
+    }
 
 
     // ************* ENVIO AL MANAGER LA PETICION DE RESERVA 
@@ -476,7 +531,7 @@ int main(int argc, char *argv[]) {
         // El índice de tarea depende de los envíos, no del número de intentos.
         int tarea_actual = num_blocks - tareas_left;
         int local_block;
-        input_file = (char *) task_input(files, tarea_actual, &local_block);
+        input_file = task_input(files, tarea_actual, &local_block);
         printf("[MAP] TRABAJADOR RESERVADO %d CONECTADO. ASIGNO TAREA %d: FICHERO %s, BLOQUE %d.\n", i + 1, tarea_actual + 1, input_file, local_block);
 
         // ************* GUARDO EL SOCKET DEL TRABAJADOR EN EL ARRAY
@@ -490,8 +545,8 @@ int main(int argc, char *argv[]) {
 
         // ************************ REGISTRO Y ENVIO LA TAREA ASIGNADA
         tareas_asignadas[trabajadores_conectados] = tarea_actual;
-        if (send_task(s_trabajador, program, input_file, output_dir, blocksize,
-                      local_block, argc_program, argv) < 0) {
+        if (send_task(s_trabajador, config.program_path, input_file, config.output_directory,
+                      config.block_size, local_block, config.program_argument_count, config.program_arguments) < 0) {
             // Una caída durante el envío también deja la tarea sin confirmar.
             tareas_pendientes[(inicio_pendientes + num_pendientes) % trabajadores_reservados] = tarea_actual;
             num_pendientes++;
@@ -622,8 +677,8 @@ int main(int argc, char *argv[]) {
             int bloque;
             const char *fichero = task_input(files, siguiente_tarea, &bloque);
             tareas_asignadas[j] = siguiente_tarea;
-            if (send_task(socket, program, fichero, output_dir, blocksize,
-                          bloque, argc_program, argv) < 0) {
+            if (send_task(socket, config.program_path, fichero, config.output_directory,
+                          config.block_size, bloque, config.program_argument_count, config.program_arguments) < 0) {
                 // Si el envío falla, vuelvo a encolar la tarea y descarto el socket.
                 tareas_pendientes[(inicio_pendientes + num_pendientes) % trabajadores_reservados] = siguiente_tarea;
                 num_pendientes++;
