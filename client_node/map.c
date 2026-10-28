@@ -374,6 +374,44 @@ static int parse_map_arguments(int argc, char *argv[], struct map_config *config
 // ************* END OF COMMAND-LINE CONFIGURATION
 // ********************************************************************
 
+// ********************************************************************
+// ************* WORKER RESERVATION REQUEST
+
+// Return an open manager socket after the request writes, or -1 on failure.
+// The caller must read the reply to learn whether the reservation was granted,
+// then keep this socket open for the job; closing it releases the reservation.
+static int request_worker_reservation(const struct map_config *config) {
+    int manager_socket = create_socket_cln_by_name(config->manager_host,
+                                                  config->manager_port);
+    if (manager_socket < 0) {
+        return -1;
+    }
+
+    printf("[MAP] Requesting %d workers from manager %s:%s.\n",
+           config->worker_count, config->manager_host, config->manager_port);
+
+    // The manager expects 'M' followed by a native-order int, unlike task fields.
+    // TODO: Ensure complete writes and handle EINTR/SIGPIPE, using the existing
+    // send_all helper where appropriate; transport fixes need a separate increment.
+    char reservation_identifier = 'M';
+    if (write(manager_socket, &reservation_identifier, sizeof(char)) < 0) {
+        perror("[MAP] Could not send worker reservation identifier");
+        close(manager_socket);
+        return -1;
+    }
+    if (write(manager_socket, &config->worker_count, sizeof(int)) < 0) {
+        perror("[MAP] Could not send requested worker count");
+        close(manager_socket);
+        return -1;
+    }
+
+    // Transfer ownership to the caller only after both write checks succeed.
+    return manager_socket;
+}
+
+// ************* END OF WORKER RESERVATION REQUEST
+// ********************************************************************
+
 int main(int argc, char *argv[]) {
     struct map_config config;
     if (parse_map_arguments(argc, argv, &config) < 0) {
@@ -405,36 +443,12 @@ int main(int argc, char *argv[]) {
     // ********************************************************************
 
 
-    // ********************************************************************
-    // ************* CREO EL SOCKET CLIENTE QUE SE VA A CONECTAR AL MANAGER
-    // ************* y lo CONECTO
-    int s_manager;
-    if ((s_manager = create_socket_cln_by_name(config.manager_host, config.manager_port)) < 0) {
+    int manager_socket = request_worker_reservation(&config);
+    if (manager_socket < 0) {
+        // TODO: Free the collected input paths on reservation-request failure;
+        // the existing cleanup gap is deferred from this structural increment.
         return 1;
     }
-
-
-    // ************* ENVIO AL MANAGER LA PETICION DE RESERVA 
-    // ************* que se identifica con el IDENTIFICADOR 'M' (por ser Maestro)
-    char id = 'M';
-    if (write(s_manager, &id, sizeof(char))<0) {
-        perror("[Maestro] -conectado con Manager- Error en write del Identificador de Operacion de Reserva de Trabajadores (M)"); close(s_manager); return 1;
-    }
-
-    // ************* ENVIO AL MANAGER EL NUMERO DE TRABAJADORES QUE QUIERO RESERVAR
-    if (write(s_manager, &nworkers, sizeof(int))<0) {
-        perror("[Maestro] -conectado con Manager- Error en write del Numero de Trabajadores que quiero reservar"); close(s_manager); return 1;
-    }
-
-    // ************* HASTA AQUI FUE LO QUE LE ENVIA AL MANAGER
-    // ********************************************************************
-
-    
-
-
-
-
-
 
     // ************* CREO UN ARRAY QUE CONTENDRA TANTOS ELEMENTOS COMO TRABAJADORES
     // ************* CADA ELEMENTO SERA UN SOCKET CONECTADO CON UN TRABAJADOR
@@ -481,9 +495,9 @@ int main(int argc, char *argv[]) {
 
         // ************* RECIBO LA IP DEL TRABAJADOR
         unsigned int ip_trabaj;
-        if((res=recv(s_manager, &ip_trabaj, sizeof(unsigned int), MSG_WAITALL)) != sizeof(unsigned int)){
+        if((res=recv(manager_socket, &ip_trabaj, sizeof(unsigned int), MSG_WAITALL)) != sizeof(unsigned int)){
             if (res!=0) perror("[Maestro] -conectado con Manager- Error en recv al recibir la IP del Trabajador que el Manager me ha reservado");
-            close(s_manager);
+            close(manager_socket);
             printf("conexión con el Manager cerrada\n\n");
             return 2;
         }
@@ -491,7 +505,7 @@ int main(int argc, char *argv[]) {
         // ************* EL MANAGER ME ESTA COMUNICANDO QUE NO SE HA PODIDO SATISFACER LA PETICION DE RESERVA
         if(ip_trabaj==INADDR_NONE){
             perror("[Maestro] -conectado con Manager- ERROR, no se ha podido satisfacer la peticion de reserva");
-            close(s_manager);
+            close(manager_socket);
             printf("conexión con el Manager cerrada\n\n");
             return 2;
         }
@@ -499,9 +513,9 @@ int main(int argc, char *argv[]) {
 
         // ************* RECIBO EL PUERTO DEL TRABAJADOR
         unsigned short puerto_trabaj;
-        if((res=recv(s_manager, &puerto_trabaj, sizeof(unsigned short), MSG_WAITALL)) != sizeof(unsigned short)){
+        if((res=recv(manager_socket, &puerto_trabaj, sizeof(unsigned short), MSG_WAITALL)) != sizeof(unsigned short)){
             if (res!=0) perror("[Maestro] -conectado con Manager- Error en recv al recibir el Puerto del Trabajador que el Manager me ha reservado");
-            close(s_manager);
+            close(manager_socket);
             printf("conexión con el Manager cerrada\n\n");
             return 2;
         }
@@ -577,7 +591,7 @@ int main(int argc, char *argv[]) {
     if (trabajadores_conectados == 0) {
         printf("[MAP] SIN TRABAJADORES DISPONIBLES. TERMINO CON CODIGO 3.\n");
         // El cierre permite al manager liberar toda la reserva del trabajo.
-        close(s_manager);
+        close(manager_socket);
         free_inputs(files, file_count);
         return 3;
     }
@@ -700,7 +714,7 @@ int main(int argc, char *argv[]) {
     for (int j = 0; j < trabajadores_conectados; j++) {
         if (sockets_trabajadores[j] >= 0) close(sockets_trabajadores[j]);
     }
-    close(s_manager);
+    close(manager_socket);
     free_inputs(files, file_count);
     if (resultado == 0) printf("[MAP] TODAS LAS TAREAS COMPLETADAS Y CONFIRMADAS.\n");
     return resultado;
