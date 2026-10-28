@@ -308,43 +308,65 @@ void connection_handler(int client_socket, int *requests_until_failure, int fail
 
 
 
+// ********************************************************************
+// ************* FAILURE SIMULATION CONFIGURATION
+
+// A missing argument disables simulation (-1). An explicit value must fit in
+// a nonnegative int. Return -1 on invalid input, before any network setup.
+static int configure_failure_simulation(const char *argument, int *requests_until_failure) {
+    *requests_until_failure = -1;
+    if (argument != NULL) {
+        char *end;
+        errno = 0;
+        long request_limit = strtol(argument, &end, 10);
+        if (errno == ERANGE || end == argument || *end != '\0' ||
+            request_limit < 0 || request_limit > INT_MAX) {
+            fprintf(stderr, "[WORKER] requests_until_failure must be an integer between 0 and %d.\n",
+                    INT_MAX);
+            return -1;
+        }
+        *requests_until_failure = (int) request_limit;
+    }
+
+    if (*requests_until_failure < 0) {
+        printf("[WORKER] Failure simulation disabled.\n");
+    } else if (*requests_until_failure == 0) {
+        printf("[WORKER] Failure scheduled after registration and before accepting a client.\n");
+    } else {
+        printf("[WORKER] Failure scheduled upon complete reception of request %d, before execution.\n",
+               *requests_until_failure);
+    }
+    return 0;
+}
+
+// Called after registration, before accept. Exiting here intentionally leaves
+// the manager with an unavailable worker, as required by the zero-limit scenario.
+static void simulate_failure_before_accept(int requests_until_failure) {
+    if (requests_until_failure == 0) {
+        printf("[WORKER] Simulated failure before accept: registration completed; "
+               "no client accepted; no task received or executed; exit status=1.\n");
+        exit(1);
+    }
+}
+
+// ************* END OF FAILURE SIMULATION CONFIGURATION
+// ********************************************************************
+
 int main(int argc, char *argv[]) {
 
-    if (argc!=3 && argc!=4) {
-        fprintf(stderr, "Usage: %s manager_host manager_port [peticiones_hasta_caida]\n", argv[0]);
+    if (argc != 3 && argc != 4) {
+        fprintf(stderr, "[WORKER] Usage: %s manager_host manager_port [requests_until_failure]\n", argv[0]);
         return 1;
     }
 
-    // ********************************************************************
-    // ************* CONFIGURO EL ARGUMENTO OPCIONAL DE SIMULACION DE CAIDAS
-    // El contador para simular caída vive en main para conservarse al cambiar de conexión.
-    // TODO: Extract failure configuration and the pre-accept failure check when
-    // refactoring startup; this increment only separates per-task simulation.
-    int peticiones_hasta_caida = -1;
-    if (argc == 4) {
-        char *fin;
-        errno = 0;
-        long valor = strtol(argv[3], &fin, 10);
-        // Rechazo texto, valores negativos y números fuera del rango de int.
-        if (errno == ERANGE || fin == argv[3] || *fin != '\0' ||
-            valor < 0 || valor > INT_MAX) {
-            fprintf(stderr, "peticiones_hasta_caida debe ser un entero entre 0 y %d\n", INT_MAX);
-            return 1;
-        }
-        peticiones_hasta_caida = (int) valor;
+    // Keep the countdown in main so it survives successive client connections.
+    int requests_until_failure;
+    if (configure_failure_simulation(argc == 4 ? argv[3] : NULL,
+                                     &requests_until_failure) < 0) {
+        return 1;
     }
-    // Conservo el parámetro original para identificar la petición que provoca la caída.
-    int parametro_caida = peticiones_hasta_caida;
-    // Informo del modo elegido antes del registro en el manager.
-    if (peticiones_hasta_caida < 0) {
-        printf("[WORKER] SIMULACION DE CAIDAS DESACTIVADA. FUNCIONAMIENTO NORMAL.\n");
-    } else if (peticiones_hasta_caida == 0) {
-        printf("[WORKER] CAIDA PROGRAMADA DESPUES DEL ALTA EN EL MANAGER Y ANTES DE ACCEPT.\n");
-    } else {
-        printf("[WORKER] CAIDA PROGRAMADA AL RECIBIR LA PETICION %d, ANTES DE PROCESARLA.\n", peticiones_hasta_caida);
-    }
-    // ************* HASTA AQUI LA CONFIGURACION DE LA SIMULACION DE CAIDAS
-    // ********************************************************************
+    // Preserve the original limit for diagnostics as the countdown decreases.
+    int failure_request_number = requests_until_failure;
 
     int s, s_conec, s_manager;
     unsigned int addr_size;
@@ -418,12 +440,7 @@ int main(int argc, char *argv[]) {
     // ************* AHORA ESPERO A QUE SE CONECTE UN MAESTRO Y ME MANDE TAREAS
     while(1) {
         addr_size=sizeof(clnt_addr);
-        // ************************ SIMULO LA CAIDA DESPUES DEL ALTA Y ANTES DE ACCEPT
-        if (peticiones_hasta_caida == 0) {
-            printf("\n[WORKER] WORKER CAÍDO JUSTO ANTES DE ACCEPT DE UN CLIENTE (MAESTRO) (PARAMETRO DE CAIDA: 0): NINGUN CLIENTE ACEPTADO NI TAREA RECIBIDA O PROCESADA. solo se dio de alta en el manager. SALIDA: EXIT(1).\n");
-            exit(1);
-        }
-        // ******************************************************************************************
+        simulate_failure_before_accept(requests_until_failure);
         // acepta la conexión
         if ((s_conec=accept(s, (struct sockaddr *)&clnt_addr, &addr_size))<0){
             perror("error en accept");
@@ -432,7 +449,7 @@ int main(int argc, char *argv[]) {
         }
         printf("conectado cliente con ip %s y puerto %u (formato red)\n",
                 inet_ntoa(clnt_addr.sin_addr), clnt_addr.sin_port); // se escribe la ip en formato decimal y en formato de host, el puerto sí sigue en formato de red
-	connection_handler(s_conec, &peticiones_hasta_caida, parametro_caida);
+        connection_handler(s_conec, &requests_until_failure, failure_request_number);
     }
     close(s); // cierra el socket general
     return 0;
