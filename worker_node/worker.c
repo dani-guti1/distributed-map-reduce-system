@@ -350,6 +350,59 @@ static void simulate_failure_before_accept(int requests_until_failure) {
 // ************* END OF FAILURE SIMULATION CONFIGURATION
 // ********************************************************************
 
+// ********************************************************************
+// ************* MANAGER REGISTRATION
+
+// Owns and closes the registration socket on every path after connecting.
+// The task port is already in network byte order; send it without conversion.
+// Return 0 only for the manager's K confirmation, or -1 on registration failure.
+static int register_with_manager(const char *manager_host, const char *manager_port,
+                                 unsigned short worker_port_network_order) {
+    int manager_socket;
+    char worker_identifier = 'W';
+    char registration_reply;
+
+    if ((manager_socket = create_socket_cln_by_name(manager_host, manager_port)) < 0) {
+        return -1;
+    }
+
+    // The registration protocol sends 'W', then the task port in network byte order.
+    // TODO: Check complete writes and handle EINTR/SIGPIPE; transport fixes are
+    // deferred so this structural increment does not change registration behavior.
+    if (write(manager_socket, &worker_identifier, sizeof(char)) < 0) {
+        perror("[WORKER] Could not send worker registration identifier");
+        close(manager_socket);
+        return -1;
+    }
+    if (write(manager_socket, &worker_port_network_order, sizeof(unsigned short)) < 0) {
+        perror("[WORKER] Could not send worker task port");
+        close(manager_socket);
+        return -1;
+    }
+
+    // TODO: Distinguish EOF/short reads from recv errors and handle interruption;
+    // perror can report stale errno here. Receive error handling is deferred.
+    if (recv(manager_socket, &registration_reply, sizeof(char), MSG_WAITALL) != sizeof(char)) {
+        perror("[WORKER] Could not receive manager registration reply");
+        close(manager_socket);
+        return -1;
+    }
+    if (registration_reply == 'K') {
+        close(manager_socket);
+        printf("[WORKER] Registration confirmed; manager connection closed.\n");
+    } else {
+        // TODO: Report the unexpected reply without errno in the diagnostics fix;
+        // the current perror behavior is retained in this structural increment.
+        perror("[WORKER] Unexpected manager registration reply; expected K");
+        close(manager_socket);
+        return -1;
+    }
+    return 0;
+}
+
+// ************* END OF MANAGER REGISTRATION
+// ********************************************************************
+
 int main(int argc, char *argv[]) {
     if (argc != 3 && argc != 4) {
         fprintf(stderr, "[WORKER] Usage: %s manager_host manager_port "
@@ -366,63 +419,25 @@ int main(int argc, char *argv[]) {
     // Preserve the original limit for diagnostics as the countdown decreases.
     int failure_request_number = requests_until_failure;
 
-    int listening_socket, client_socket, manager_socket;
+    int listening_socket, client_socket;
     unsigned int client_address_size;
     struct sockaddr_in client_address;
-    unsigned short worker_port_network_order;
-    char worker_identifier = 'W';
-    char registration_reply;
+    unsigned short worker_port_in_network_order;
 
     // ************* TASK LISTENER SETUP
     // Port 0 lets the OS choose a port. The helper returns it in network byte order.
-    if ((listening_socket = create_socket_srv(0, &worker_port_network_order)) < 0) {
+    if ((listening_socket = create_socket_srv(0, &worker_port_in_network_order)) < 0) {
         return 1;
     }
     printf("[WORKER] Task listener created; assigned port (network byte order)=%hu.\n",
-           worker_port_network_order);
+           worker_port_in_network_order);
     // ********************************************************************
 
-    // ********************************************************************
-    // ************* MANAGER REGISTRATION
     // TODO: Close the listener on registration failure in a resource-cleanup
-    // increment; this formatting pass preserves the existing error paths.
-    if ((manager_socket = create_socket_cln_by_name(argv[1], argv[2])) < 0) {
+    // increment; this extraction preserves the existing error paths.
+    if (register_with_manager(argv[1], argv[2], worker_port_in_network_order) < 0) {
         return 1;
     }
-
-    // The registration protocol sends 'W', then the task port in network byte order.
-    // TODO: Check complete writes and handle EINTR/SIGPIPE; transport fixes are
-    // deferred so this consistency pass does not change registration behavior.
-    if (write(manager_socket, &worker_identifier, sizeof(char)) < 0) {
-        perror("[WORKER] Could not send worker registration identifier");
-        close(manager_socket);
-        return 1;
-    }
-    if (write(manager_socket, &worker_port_network_order, sizeof(unsigned short)) < 0) {
-        perror("[WORKER] Could not send worker task port");
-        close(manager_socket);
-        return 1;
-    }
-
-    // TODO: Distinguish EOF/short reads from recv errors and handle interruption;
-    // perror can report stale errno here. Receive error handling is deferred.
-    if (recv(manager_socket, &registration_reply, sizeof(char), MSG_WAITALL) != sizeof(char)) {
-        perror("[WORKER] Could not receive manager registration reply");
-        close(manager_socket);
-        return 1;
-    }
-    if (registration_reply == 'K') {
-        close(manager_socket);
-        printf("[WORKER] Registration confirmed; manager connection closed.\n");
-    } else {
-        // TODO: Report the unexpected reply without errno in the diagnostics fix;
-        // the current perror behavior is retained in this formatting pass.
-        perror("[WORKER] Unexpected manager registration reply; expected K");
-        close(manager_socket);
-        return 1;
-    }
-    // ************* END OF MANAGER REGISTRATION
-    // ********************************************************************
 
 
     // ********************************************************************
