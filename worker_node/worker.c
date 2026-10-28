@@ -224,31 +224,51 @@ static int execute_task(const struct task_request *task) {
 // ************* END OF TASK EXECUTION
 // ********************************************************************
 
+// ********************************************************************
+// ************* FAILURE SIMULATION AFTER TASK RECEPTION
+
+// Called only for a complete request, before creating output or executing it.
+// The counter belongs to main so reconnecting clients do not reset the limit.
+// This function intentionally terminates the worker when the limit is reached.
+// This is the single function that keeps track of the number of tasks to failure.
+static void simulate_failure_before_task(const struct task_request *task,
+                                         int *requests_until_failure,
+                                         int failure_request_number) {
+    // -1 disables simulation; 0 is handled before accept in main.
+    if (*requests_until_failure <= 0) {
+        return;
+    }
+
+    (*requests_until_failure)--;
+    if (*requests_until_failure == 0) {
+        printf("[WORKER] Simulated failure before executing request %d: "
+               "input=%s; block=%d; prior requests=%d; exit status=1.\n",
+               failure_request_number, task->input_file, task->block_index,
+               failure_request_number - 1);
+        exit(1);
+    }
+
+    printf("[WORKER] Complete request accepted for execution: input=%s; block=%d; "
+           "requests until simulated failure=%d.\n",
+           task->input_file, task->block_index, *requests_until_failure);
+}
+
+// ************* END OF FAILURE SIMULATION AFTER TASK RECEPTION
+// ********************************************************************
+
 // The failure counter is shared across connections and advances only for complete tasks.
-void connection_handler(int s, int *peticiones_hasta_caida, int parametro_caida) {
+void connection_handler(int client_socket, int *requests_until_failure, int failure_request_number) {
     while (1) {
         struct task_request task = {0};
         printf("[WORKER] Waiting for a task from the connected client.\n");
-        if (receive_task(s, &task) < 0) {
+        if (receive_task(client_socket, &task) < 0) {
             // TODO: Release partially received task data before closing the connection;
             // the existing leak is retained pending a separate resource-cleanup increment.
             break;
         }
 
-        // ********************************************************************
-        // ************* SIMULO LA CAIDA TRAS RECIBIR UNA PETICION COMPLETA
-        // Sin argumento opcional, el contador vale -1 y no se modifica.
-        if (*peticiones_hasta_caida > 0) {
-            // Descuento la petición antes de crear su salida o ejecutar el programa.
-            (*peticiones_hasta_caida)--;
-            if (*peticiones_hasta_caida == 0) {
-                printf("\n[WORKER] WORKER CAÍDO ANTES DE PROCESAR LA PETICION %d (PARAMETRO DE CAIDA: %d). CLIENTE CONECTADO Y TODOS LOS DATOS RECIBIDOS. FICHERO: %s; BLOQUE: %d. PETICIONES ANTERIORES COMPLETADAS: %d. ESTA TAREA NO SE PROCESA. SALIDA: EXIT(1).\n", parametro_caida, parametro_caida, task.input_file, task.block_index, parametro_caida - 1);
-                exit(1);
-            }
-            printf("[WORKER] PETICION COMPLETA RECIBIDA. PROCESO ESTA TAREA; LA CAIDA OCURRIRA TRAS RECIBIR %d PETICIONES MAS.\n", *peticiones_hasta_caida);
-        }
-        // ************* HASTA AQUI LA COMPROBACION DE CAIDA POR PETICIONES
-        // ********************************************************************
+        // checks if failure must be simulated and updates the number for it
+        simulate_failure_before_task(&task, requests_until_failure, failure_request_number);
 
         if (execute_task(&task) < 0) {
             // TODO: Free the task on execution failure as part of resource cleanup.
@@ -259,7 +279,7 @@ void connection_handler(int s, int *peticiones_hasta_caida, int parametro_caida)
         // TODO: Handle interrupted writes and SIGPIPE on client disconnect; transport
         // hardening is deferred alongside execution-result validation.
         char acknowledgment = 'K';
-        if (write(s, &acknowledgment, sizeof(acknowledgment)) != sizeof(acknowledgment)) {
+        if (write(client_socket, &acknowledgment, sizeof(acknowledgment)) != sizeof(acknowledgment)) {
             perror("[WORKER] Could not send task acknowledgment");
         } else {
             printf("[WORKER] Task acknowledgment sent: input=%s; block=%d.\n",
@@ -275,7 +295,7 @@ void connection_handler(int s, int *peticiones_hasta_caida, int parametro_caida)
     }
 
     // ************* CIERRO EL SOCKET CON EL MAESTRO
-    close(s);
+    close(client_socket);
     printf("conexión del cliente cerrada\n\n");
     printf("************************************************************************\n\n");
 }
@@ -298,6 +318,8 @@ int main(int argc, char *argv[]) {
     // ********************************************************************
     // ************* CONFIGURO EL ARGUMENTO OPCIONAL DE SIMULACION DE CAIDAS
     // El contador para simular caída vive en main para conservarse al cambiar de conexión.
+    // TODO: Extract failure configuration and the pre-accept failure check when
+    // refactoring startup; this increment only separates per-task simulation.
     int peticiones_hasta_caida = -1;
     if (argc == 4) {
         char *fin;
