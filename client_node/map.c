@@ -412,6 +412,59 @@ static int request_worker_reservation(const struct map_config *config) {
 // ************* END OF WORKER RESERVATION REQUEST
 // ********************************************************************
 
+// ********************************************************************
+// ************* WORKER ENDPOINT RECEPTION
+
+// Keep both fields in network byte order for create_socket_cln_by_addr.
+struct worker_endpoint {
+    unsigned int address_in_network_order;
+    unsigned short port_in_network_order;
+};
+
+// Borrow the manager socket. Return 0 for one complete endpoint, or -1 for
+// denial/receive failure. The caller must not use a partially received endpoint.
+static int receive_worker_endpoint(int manager_socket, struct worker_endpoint *endpoint) {
+    // TODO: Handle interrupted/short reads explicitly; MSG_WAITALL can return
+    // early. This extraction preserves the existing single-recv checks.
+    ssize_t received_bytes = recv(manager_socket, &endpoint->address_in_network_order,
+                                  sizeof(endpoint->address_in_network_order), MSG_WAITALL);
+    if (received_bytes != sizeof(endpoint->address_in_network_order)) {
+        if (received_bytes < 0) {
+            perror("[MAP] Could not receive worker IP address");
+        } else {
+            fprintf(stderr, "[MAP] Incomplete worker IP address: received %zd of %zu bytes.\n",
+                    received_bytes, sizeof(endpoint->address_in_network_order));
+        }
+        return -1;
+    }
+
+    // A denial consists only of INADDR_NONE; no port follows this marker.
+    if (endpoint->address_in_network_order == INADDR_NONE) {
+        fprintf(stderr, "[MAP] Manager denied the worker reservation.\n");
+        return -1;
+    }
+
+    received_bytes = recv(manager_socket, &endpoint->port_in_network_order,
+                          sizeof(endpoint->port_in_network_order), MSG_WAITALL);
+    if (received_bytes != sizeof(endpoint->port_in_network_order)) {
+        if (received_bytes < 0) {
+            perror("[MAP] Could not receive worker port");
+        } else {
+            fprintf(stderr, "[MAP] Incomplete worker port: received %zd of %zu bytes.\n",
+                    received_bytes, sizeof(endpoint->port_in_network_order));
+        }
+        return -1;
+    }
+
+    struct in_addr worker_address = { .s_addr = endpoint->address_in_network_order };
+    printf("[MAP] Worker endpoint received: %s:%u.\n",
+           inet_ntoa(worker_address), ntohs(endpoint->port_in_network_order));
+    return 0;
+}
+
+// ************* END OF WORKER ENDPOINT RECEPTION
+// ********************************************************************
+
 int main(int argc, char *argv[]) {
     struct map_config config;
     if (parse_map_arguments(argc, argv, &config) < 0) {
@@ -421,7 +474,6 @@ int main(int argc, char *argv[]) {
     // Keep scheduling state separate from the original command-line configuration.
     int nworkers = config.worker_count;
     const char *input_file = config.input_path;
-    int res;
 
     // ********************************************************************
     // ************* PREPARO LOS FICHEROS Y EL NUMERO TOTAL DE TAREAS
@@ -489,44 +541,15 @@ int main(int argc, char *argv[]) {
     // *************************************************************************************
     for(int i=0; i<trabajadores_reservados; i++){
 
-        // ************************************************************************************************
-        // ************* RECIBO DEL MANAGER
-        // ************* (LA INFORMACION DE LOS TRABAJADORES)
-
-        // ************* RECIBO LA IP DEL TRABAJADOR
-        unsigned int ip_trabaj;
-        if((res=recv(manager_socket, &ip_trabaj, sizeof(unsigned int), MSG_WAITALL)) != sizeof(unsigned int)){
-            if (res!=0) perror("[Maestro] -conectado con Manager- Error en recv al recibir la IP del Trabajador que el Manager me ha reservado");
+        struct worker_endpoint endpoint;
+        // Consume every reserved endpoint, even when no initial tasks remain.
+        if (receive_worker_endpoint(manager_socket, &endpoint) < 0) {
+            // TODO: Free input paths and close already connected workers on this
+            // early exit; resource cleanup is deferred from this extraction.
             close(manager_socket);
-            printf("conexión con el Manager cerrada\n\n");
+            printf("[MAP] Manager connection closed after reservation reply failure.\n");
             return 2;
         }
-        // ************* SI LA IP = INADDR_NONE, ERROR
-        // ************* EL MANAGER ME ESTA COMUNICANDO QUE NO SE HA PODIDO SATISFACER LA PETICION DE RESERVA
-        if(ip_trabaj==INADDR_NONE){
-            perror("[Maestro] -conectado con Manager- ERROR, no se ha podido satisfacer la peticion de reserva");
-            close(manager_socket);
-            printf("conexión con el Manager cerrada\n\n");
-            return 2;
-        }
-
-
-        // ************* RECIBO EL PUERTO DEL TRABAJADOR
-        unsigned short puerto_trabaj;
-        if((res=recv(manager_socket, &puerto_trabaj, sizeof(unsigned short), MSG_WAITALL)) != sizeof(unsigned short)){
-            if (res!=0) perror("[Maestro] -conectado con Manager- Error en recv al recibir el Puerto del Trabajador que el Manager me ha reservado");
-            close(manager_socket);
-            printf("conexión con el Manager cerrada\n\n");
-            return 2;
-        }
-
-        // ************* HASTA AQUI FUE LO QUE LE RECIBO DEL MANAGER
-        // ************* (LA INFORMACION DE LOS TRABAJADORES)
-        // ************************************************************************************************
-
-
-    
-
 
         // ************************************************************************************************
         // ************* AHORA DEBO CONECTARME AL TRABAJADOR CON create_socket_cln_by_addr()
@@ -536,7 +559,7 @@ int main(int argc, char *argv[]) {
         // trabajadores para los que existe una primera tarea.
         if (tareas_left == 0) continue;
         int s_trabajador;
-        if ((s_trabajador=create_socket_cln_by_addr(ip_trabaj, puerto_trabaj))<0) {
+        if ((s_trabajador=create_socket_cln_by_addr(endpoint.address_in_network_order, endpoint.port_in_network_order))<0) {
             // No consumo ninguna tarea: la recibirá el siguiente trabajador accesible.
             printf("[MAP] TRABAJADOR RESERVADO %d INACCESIBLE. DESCARTADO PARA ESTE TRABAJO.\n", i + 1);
             continue;
