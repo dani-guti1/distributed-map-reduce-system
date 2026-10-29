@@ -570,6 +570,26 @@ static int select_next_task(struct pending_task_queue *pending_tasks, int total_
 // ************* END OF TASK SCHEDULING
 // ********************************************************************
 
+// ********************************************************************
+// ************* WORKER EXECUTION TRACKING
+
+enum worker_connection_state {
+    WORKER_DISCONNECTED,
+    WORKER_AVAILABLE,
+    WORKER_BUSY
+};
+
+struct worker_connection_and_task {
+    // Owns an open socket until disconnected; -1 marks a closed descriptor.
+    int socket;
+    enum worker_connection_state state;
+    // Meaningful only while WORKER_BUSY; state determines whether a task exists.
+    int assigned_task_index;
+};
+
+// ************* END OF WORKER EXECUTION TRACKING
+// ********************************************************************
+
 int main(int argc, char *argv[]) {
     struct map_config config;
     if (parse_map_arguments(argc, argv, &config) < 0) {
@@ -607,15 +627,11 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    // ************* CREO UN ARRAY QUE CONTENDRA TANTOS ELEMENTOS COMO TRABAJADORES
-    // ************* CADA ELEMENTO SERA UN SOCKET CONECTADO CON UN TRABAJADOR
-    int sockets_trabajadores[nworkers];
     // ********************************************************************
-    // ************* PREPARO EL REGISTRO DE TAREAS Y LA COLA FIFO DE PENDIENTES
-    // Cada posición identifica un socket y la tarea global que espera confirmación.
-    // El valor -1 en tareas_asignadas indica un trabajador disponible y conectado.
-    int tareas_asignadas[nworkers];
-    // Cada trabajador se descarta una sola vez (cuando se cae): aporta como máximo una tarea a la cola.
+    // ************* WORKER RECORDS AND PENDING TASK STORAGE
+    // Only records admitted after a successful initial send are used.
+    struct worker_connection_and_task workers[nworkers];
+    // Each discarded worker contributes at most one pending task.
     int pending_task_storage[nworkers];
     struct pending_task_queue pending_tasks = {
         .entries = pending_task_storage,
@@ -623,16 +639,17 @@ int main(int argc, char *argv[]) {
         .head = 0,
         .count = 0
     };
-    // ************* HASTA AQUI LAS ESTRUCTURAS DE SEGUIMIENTO DEL TRABAJO
+    // ************* END OF WORKER RECORDS AND PENDING TASK STORAGE
     // ********************************************************************
 
 
     // ********************************************************************
-    // ************* DISTINGO LOS TRABAJADORES RESERVADOS DE LOS CONECTADOS
-    // Debo recibir todas las direcciones, aunque algunas conexiones fallen.
-    int trabajadores_reservados = nworkers;
-    // Solo guardo sockets válidos, sin huecos por trabajadores descartados.
-    int trabajadores_conectados = 0;
+    // ************* RESERVED WORKERS AND ADMITTED CONNECTIONS
+    // Consume all reserved endpoints, including those whose connection fails.
+    int reserved_worker_count = nworkers;
+    // Counts admitted records; disconnected records remain in the array later.
+    int worker_record_count = 0;
+    // ************* END OF RESERVED WORKERS AND ADMITTED CONNECTIONS
     // ********************************************************************
 
 
@@ -648,7 +665,7 @@ int main(int argc, char *argv[]) {
     // ********************************************************************
     // ************* INITIAL TASK DISPATCH
 
-    for (int reserved_index = 0; reserved_index < trabajadores_reservados; reserved_index++) {
+    for (int reserved_index = 0; reserved_index < reserved_worker_count; reserved_index++) {
         struct worker_endpoint endpoint;
         // Consume every reserved endpoint, even when no initial tasks remain.
         if (receive_worker_endpoint(manager_socket, &endpoint) < 0) {
@@ -672,15 +689,18 @@ int main(int argc, char *argv[]) {
         struct map_task task = build_task(&config, files, task_index);
         printf("[MAP] Sending initial task %d: input=%s; block=%d; socket=%d.\n",
                task_index + 1, task.input_file, task.block_index, worker_socket);
-        tareas_asignadas[trabajadores_conectados] = task_index;
         if (send_task(worker_socket, &task) < 0) {
             // Once attempted, the task enters the retry queue if sending fails.
             enqueue_pending_task(&pending_tasks, task_index);
             printf("[MAP] Initial task %d queued for retry after send failure.\n", task_index + 1);
             close(worker_socket);
         } else {
-            // Keep connected sockets compact, aligned with their assigned tasks.
-            sockets_trabajadores[trabajadores_conectados++] = worker_socket;
+            // Admit the connection with its first task awaiting confirmation.
+            workers[worker_record_count++] = (struct worker_connection_and_task) {
+                .socket = worker_socket,
+                .state = WORKER_BUSY,
+                .assigned_task_index = task_index
+            };
         }
         unassigned_task_count--;
     }
@@ -691,7 +711,7 @@ int main(int argc, char *argv[]) {
     // ********************************************************************
     // ************* COMPRUEBO SI HAY TRABAJADORES PARA CONTINUAR EL TRABAJO
     // No llamo a mayor() ni a select() con una lista vacía de trabajadores.
-    if (trabajadores_conectados == 0) {
+    if (worker_record_count == 0) {
         printf("[MAP] SIN TRABAJADORES DISPONIBLES. TERMINO CON CODIGO 3.\n");
         // El cierre permite al manager liberar toda la reserva del trabajo.
         close(manager_socket);
@@ -699,7 +719,7 @@ int main(int argc, char *argv[]) {
         return 3;
     }
     // El reparto posterior utiliza únicamente los sockets realmente conectados.
-    nworkers = trabajadores_conectados;
+    nworkers = worker_record_count;
     printf("[MAP] REPARTO INICIAL COMPLETADO: %d TRABAJADORES CONECTADOS; %d TAREAS POR ASIGNAR.\n", nworkers, unassigned_task_count);
     // ************* HASTA AQUI LA COMPROBACION DEL REPARTO INICIAL
     // ********************************************************************
@@ -707,24 +727,27 @@ int main(int argc, char *argv[]) {
     // *************************************************************************************
     // ***************** CONFIRMO TAREAS Y REASIGNO LAS PENDIENTES EN FIFO *******************
     // *************************************************************************************
-    // Mantengo posiciones estables: un socket caído pasa a -1, sin mover sus tareas.
-    int trabajadores_activos = trabajadores_conectados;
+    // Keep record positions stable when workers become disconnected.
+    int active_worker_count = worker_record_count;
     int tareas_completadas = 0;
     int resultado = 0;
     while (tareas_completadas < num_blocks) {
-        if (trabajadores_activos == 0) {
+        if (active_worker_count == 0) {
             printf("[MAP] SIN TRABAJADORES DISPONIBLES Y CON TRABAJO INCOMPLETO. TERMINO CON CODIGO 3.\n");
             resultado = 3;
             break;
         }
 
-        // Reconstruyo los descriptores para excluir definitivamente los caídos.
+        // Monitor connected workers, including those waiting without a task.
         fd_set disponibles;
         FD_ZERO(&disponibles);
         int socket_mayor = -1;
-        for (int j = 0; j < trabajadores_conectados; j++) {
-            int socket = sockets_trabajadores[j];
-            if (socket < 0) continue;
+        for (int worker_index = 0; worker_index < worker_record_count; worker_index++) {
+            struct worker_connection_and_task *worker = &workers[worker_index];
+            int socket = worker->socket;
+            if (worker->state == WORKER_DISCONNECTED) {
+                continue;
+            }
             FD_SET(socket, &disponibles);
             if (socket > socket_mayor) socket_mayor = socket;
         }
@@ -736,9 +759,12 @@ int main(int argc, char *argv[]) {
             break;
         }
 
-        for (int j = 0; j < trabajadores_conectados; j++) {
-            int socket = sockets_trabajadores[j];
-            if (socket < 0 || !FD_ISSET(socket, &disponibles)) continue;
+        for (int worker_index = 0; worker_index < worker_record_count; worker_index++) {
+            struct worker_connection_and_task *worker = &workers[worker_index];
+            int socket = worker->socket;
+            if (worker->state == WORKER_DISCONNECTED || !FD_ISSET(socket, &disponibles)) {
+                continue;
+            }
             char respuesta;
             ssize_t recibidos = recv(socket, &respuesta, sizeof(respuesta), MSG_WAITALL);
             if (recibidos < 0 && errno == EINTR) continue;
@@ -746,31 +772,31 @@ int main(int argc, char *argv[]) {
             // ********************************************************************
             // ************* DETECTO UNA CAIDA Y GUARDO SU TAREA SIN CONFIRMAR
             if (recibidos <= 0) {
-                if (tareas_asignadas[j] >= 0) {
-                    int tarea = tareas_asignadas[j];
-                    enqueue_pending_task(&pending_tasks, tarea);
-                    printf("[MAP] TRABAJADOR CAIDO (SOCKET %d). TAREA %d GUARDADA EN FIFO; PENDIENTES: %d.\n", socket, tarea + 1, pending_tasks.count);
+                if (worker->state == WORKER_BUSY) {
+                    int task_index = worker->assigned_task_index;
+                    enqueue_pending_task(&pending_tasks, task_index);
+                    printf("[MAP] TRABAJADOR CAIDO (SOCKET %d). TAREA %d GUARDADA EN FIFO; PENDIENTES: %d.\n", socket, task_index + 1, pending_tasks.count);
                 } else {
                     printf("[MAP] TRABAJADOR DISPONIBLE DESCONECTADO (SOCKET %d), SIN TAREA ASIGNADA.\n", socket);
                 }
                 close(socket);
-                sockets_trabajadores[j] = -1;
-                tareas_asignadas[j] = -1;
-                trabajadores_activos--;
+                worker->socket = -1;
+                worker->state = WORKER_DISCONNECTED;
+                active_worker_count--;
                 continue;
             }
             // ************* HASTA AQUI LA DETECCION DE CAIDAS Y EL REGISTRO FIFO
             // ********************************************************************
 
-            // Solo la confirmación K permite dar una tarea por completada.
-            if (respuesta != 'K' || tareas_asignadas[j] < 0) {
+            // Accept completion only for a busy worker acknowledging its assigned task.
+            if (respuesta != 'K' || worker->state != WORKER_BUSY) {
                 fprintf(stderr, "[MAP] RESPUESTA INESPERADA DEL TRABAJADOR (SOCKET %d).\n", socket);
                 resultado = 1;
                 break;
             }
-            printf("[MAP] TAREA %d CONFIRMADA POR EL TRABAJADOR (SOCKET %d).\n", tareas_asignadas[j] + 1, socket);
+            printf("[MAP] TAREA %d CONFIRMADA POR EL TRABAJADOR (SOCKET %d).\n", worker->assigned_task_index + 1, socket);
             tareas_completadas++;
-            tareas_asignadas[j] = -1;
+            worker->state = WORKER_AVAILABLE;
 
             int next_task_index = select_next_task(&pending_tasks, num_blocks,
                                                     &unassigned_task_count, socket);
@@ -780,15 +806,16 @@ int main(int argc, char *argv[]) {
             }
 
             struct map_task task = build_task(&config, files, next_task_index);
-            tareas_asignadas[j] = next_task_index;
+            worker->assigned_task_index = next_task_index;
+            worker->state = WORKER_BUSY;
             if (send_task(socket, &task) < 0) {
-                // Si el envío falla, vuelvo a encolar la tarea y descarto el socket.
+                // A failed send queues the task again and disconnects this worker.
                 enqueue_pending_task(&pending_tasks, next_task_index);
                 printf("[MAP] CAIDA DURANTE EL ENVIO. TAREA %d GUARDADA EN FIFO.\n", next_task_index + 1);
                 close(socket);
-                sockets_trabajadores[j] = -1;
-                tareas_asignadas[j] = -1;
-                trabajadores_activos--;
+                worker->socket = -1;
+                worker->state = WORKER_DISCONNECTED;
+                active_worker_count--;
             }
             // ************* HASTA AQUI LA SELECCION Y EL ENVIO DE LA SIGUIENTE TAREA
             // ********************************************************************
@@ -798,9 +825,14 @@ int main(int argc, char *argv[]) {
     // ************* HASTA AQUI LA CONFIRMACION Y REASIGNACION DE TAREAS
     // ********************************************************************
 
-    // Cierro los workers al terminar todo el trabajo, no cuando se agota la entrada.
-    for (int j = 0; j < trabajadores_conectados; j++) {
-        if (sockets_trabajadores[j] >= 0) close(sockets_trabajadores[j]);
+    // Close remaining connections after processing finishes, including idle workers.
+    for (int worker_index = 0; worker_index < worker_record_count; worker_index++) {
+        struct worker_connection_and_task *worker = &workers[worker_index];
+        if (worker->state != WORKER_DISCONNECTED) {
+            close(worker->socket);
+            worker->socket = -1;
+            worker->state = WORKER_DISCONNECTED;
+        }
     }
     close(manager_socket);
     free_inputs(files, file_count);
