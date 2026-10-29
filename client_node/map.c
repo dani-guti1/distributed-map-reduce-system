@@ -186,21 +186,31 @@ static int send_all(int socket, const void *data, size_t length) {
 
 // ********************************************************************
 // ************* TASK TRANSMISSION
+// Prepared task data borrows strings from configuration and the input list.
+// Those owners must remain alive until transmission finishes.
+struct map_task {
+    const char *program;
+    const char *input_file;
+    const char *output_directory;
+    int block_size;
+    int block_index;
+    int argument_count;
+    char **arguments;
+};
+
 // Send the supplied task fields for initial assignments, new tasks and retries.
 // The caller prepares the fields and owns task selection, socket cleanup and retries.
-static int send_task(int s_trabajador, const char *program, const char *input_file,
-                     const char *output_dir, int blocksize, int local_block,
-                     int argc_program, char **program_arguments) {
+static int send_task(int worker_socket, const struct map_task *task) {
     // ************************ ENVIO AL TRABAJADOR EL NOMBRE DEL PROGRAMA ****************************
     // ************* ENVIO AL TRABAJADOR LA LONGITUD DEL STRING QUE VA A RECIBIR
-    int len_program = strlen(program) + 1; // para incluir el \n
+    int len_program = strlen(task->program) + 1; // para incluir el \n
     len_program = htonl(len_program); // lo paso a formato red
-    if (send_all(s_trabajador, &len_program, sizeof(int))<0) {
+    if (send_all(worker_socket, &len_program, sizeof(int))<0) {
         perror("[Maestro] -conectado con Trabajador- Error en write de la LONGITUD del String que va a mandar. El String que contiene el PROGRAMA"); return -1;
     }
     // ************* ENVIO AL TRABAJADOR EL NOMBRE DEL PROGRAMA
     // no se usa & porque ya es un puntero
-    if (send_all(s_trabajador, program, strlen(program) + 1)<0) {
+    if (send_all(worker_socket, task->program, strlen(task->program) + 1)<0) {
         perror("[Maestro] -conectado con Trabajador- Error en write del STRING que va a mandar. El String que contiene el PROGRAMA"); return -1;
     }
     // *****************************************************************************************
@@ -209,14 +219,14 @@ static int send_task(int s_trabajador, const char *program, const char *input_fi
 
     // ************************ ENVIO AL TRABAJADOR EL NOMBRE DEL FICHERO DE ENTRADA *************************
     // ************* ENVIO AL TRABAJADOR LA LONGITUD DEL STRING QUE VA A RECIBIR
-    int len_input_file = strlen(input_file) + 1; // para incluir el \n
+    int len_input_file = strlen(task->input_file) + 1; // para incluir el \n
     len_input_file = htonl(len_input_file); // lo paso a formato red
-    if (send_all(s_trabajador, &len_input_file, sizeof(int))<0) {
+    if (send_all(worker_socket, &len_input_file, sizeof(int))<0) {
         perror("[Maestro] -conectado con Trabajador- Error en write de la LONGITUD del String que va a mandar. El String que contiene el INPUT FILE"); return -1;
     }
     // ************* ENVIO AL TRABAJADOR EL NOMBRE DEL INPUT FILE
     // no se usa & porque ya es un puntero
-    if (send_all(s_trabajador, input_file, strlen(input_file) + 1)<0) {
+    if (send_all(worker_socket, task->input_file, strlen(task->input_file) + 1)<0) {
         perror("[Maestro] -conectado con Trabajador- Error en write del STRING que va a mandar. El String que contiene el INPUT FILE"); return -1;
     }
     // *********************************************************************************************
@@ -225,14 +235,14 @@ static int send_task(int s_trabajador, const char *program, const char *input_fi
 
     // ************************ ENVIO AL TRABAJADOR EL NOMBRE DEL DIRECTORIO DE SALIDA *************************
     // ************* ENVIO AL TRABAJADOR LA LONGITUD DEL STRING QUE VA A RECIBIR
-    int len_output_dir = strlen(output_dir) + 1; // para incluir el \n
+    int len_output_dir = strlen(task->output_directory) + 1; // para incluir el \n
     len_output_dir = htonl(len_output_dir); // lo paso a formato red
-    if (send_all(s_trabajador, &len_output_dir, sizeof(int))<0) {
+    if (send_all(worker_socket, &len_output_dir, sizeof(int))<0) {
         perror("[Maestro] -conectado con Trabajador- Error en write de la LONGITUD del String que va a mandar. El String que contiene el OUTPUT DIRECTORY"); return -1;
     }
     // ************* ENVIO AL TRABAJADOR EL NOMBRE DEL OUTPUT DIRECTORY
     // no se usa & porque ya es un puntero
-    if (send_all(s_trabajador, output_dir, strlen(output_dir) + 1)<0) {
+    if (send_all(worker_socket, task->output_directory, strlen(task->output_directory) + 1)<0) {
         perror("[Maestro] -conectado con Trabajador- Error en write del STRING que va a mandar. El String que contiene el OUTPUT DIRECTORY"); return -1;
     }
     // *********************************************************************************************
@@ -240,20 +250,19 @@ static int send_task(int s_trabajador, const char *program, const char *input_fi
 
 
     // ************************ ENVIO AL TRABAJADOR EL TAMANO DE BLOQUE ****************************
-    blocksize = htonl(blocksize); // lo paso a formato red
-    if (send_all(s_trabajador, &blocksize, sizeof(int))<0) {
+    int block_size_network_order = htonl(task->block_size); // lo paso a formato red
+    if (send_all(worker_socket, &block_size_network_order, sizeof(int))<0) {
         perror("[Maestro] -conectado con Trabajador- Error en write del TAMANO DE BLOQUE"); return -1;
     }
-    blocksize = ntohl(blocksize); // lo regreso al formato de mi maquina
     // *********************************************************************************************
 
 
 
     // ************************ ENVIO AL TRABAJADOR EL NUMERO DE BLOQUE ****************************
     // Envío el bloque relativo al fichero, no el índice global de la tarea.
-    int num_bloque = local_block;
+    int num_bloque = task->block_index;
     num_bloque = htonl(num_bloque); // lo paso a formato red
-    if (send_all(s_trabajador, &num_bloque, sizeof(int))<0) {
+    if (send_all(worker_socket, &num_bloque, sizeof(int))<0) {
         perror("[Maestro] -conectado con Trabajador- Error en write del NUMERO DE BLOQUE"); return -1;
     }
     // *********************************************************************************************
@@ -261,27 +270,26 @@ static int send_task(int s_trabajador, const char *program, const char *input_fi
 
 
     // ************************ ENVIO AL TRABAJADOR EL NÚMERO DE ARGUMENTOS DE PROGRAM *************
-    argc_program = htonl(argc_program); // lo paso a formato red
-    if (send_all(s_trabajador, &argc_program, sizeof(int))<0) {
+    int argument_count_network_order = htonl(task->argument_count); // lo paso a formato red
+    if (send_all(worker_socket, &argument_count_network_order, sizeof(int))<0) {
         perror("[Maestro] -conectado con Trabajador- Error en write del NUMERO DE ARGUMENTOS"); return -1;
     }
-    argc_program = ntohl(argc_program); // lo regreso al formato de mi maquina
     // *********************************************************************************************
 
 
 
     // ************************ BUCLE DE ENVIO DE ARGUMENTOS ***************************************
-    for(int i=0; i < argc_program; i++){
+    for(int i=0; i < task->argument_count; i++){
         // ************************ ENVIO AL TRABAJADOR EL NOMBRE DEL ARGUMENTO ********************
         // ************* ENVIO AL TRABAJADOR LA LONGITUD DEL STRING QUE VA A RECIBIR
-        int len_argumento = strlen(program_arguments[i]) + 1; // Include the terminating NUL.
+        int len_argumento = strlen(task->arguments[i]) + 1; // Include the terminating NUL.
         len_argumento = htonl(len_argumento); // lo paso a formato red
-        if (send_all(s_trabajador, &len_argumento, sizeof(int))<0) {
+        if (send_all(worker_socket, &len_argumento, sizeof(int))<0) {
             perror("[Maestro] -conectado con Trabajador- Error en write de la LONGITUD del String que va a mandar. El String que contiene el ARGUMENTO"); return -1;
         }
         // ************* ENVIO AL TRABAJADOR EL NOMBRE DEL ARGUMENTO
         // no se usa & porque ya es un puntero
-        if (send_all(s_trabajador, program_arguments[i], strlen(program_arguments[i]) + 1)<0) {
+        if (send_all(worker_socket, task->arguments[i], strlen(task->arguments[i]) + 1)<0) {
             perror("[Maestro] -conectado con Trabajador- Error en write del STRING que va a mandar. El String que contiene el ARGUMENTO"); return -1;
         }
         // *****************************************************************************************
@@ -489,6 +497,30 @@ static int connect_reserved_worker(const struct worker_endpoint *endpoint,
 // ************* END OF RESERVED WORKER CONNECTION
 // ********************************************************************
 
+// ********************************************************************
+// ************* TASK CONSTRUCTION
+
+// The scheduler supplies a valid global index from the collected input tasks.
+// Building a task neither advances scheduling counters nor changes the retry queue.
+static struct map_task build_task(const struct map_config *config,
+                                  const input_entry *files, int task_index) {
+    int block_index;
+    const char *input_path = task_input(files, task_index, &block_index);
+    struct map_task task = {
+        .program = config->program_path,
+        .input_file = input_path,
+        .output_directory = config->output_directory,
+        .block_size = config->block_size,
+        .block_index = block_index,
+        .argument_count = config->program_argument_count,
+        .arguments = config->program_arguments
+    };
+    return task;
+}
+
+// ************* END OF TASK CONSTRUCTION
+// ********************************************************************
+
 int main(int argc, char *argv[]) {
     struct map_config config;
     if (parse_map_arguments(argc, argv, &config) < 0) {
@@ -583,17 +615,14 @@ int main(int argc, char *argv[]) {
             continue;
         }
 
-        // TODO: Review task construction and normal/retry dispatch together in
-        // the next approved increment; this change only unifies transmission.
+        // TODO: Extract normal/retry task selection in a later scheduling increment;
+        // task construction is shared, while the existing selection policy stays here.
         int task_index = num_blocks - tareas_left;
-        int local_block;
-        const char *input_path = task_input(files, task_index, &local_block);
+        struct map_task task = build_task(&config, files, task_index);
         printf("[MAP] Sending initial task %d: input=%s; block=%d; socket=%d.\n",
-               task_index + 1, input_path, local_block, worker_socket);
+               task_index + 1, task.input_file, task.block_index, worker_socket);
         tareas_asignadas[trabajadores_conectados] = task_index;
-        if (send_task(worker_socket, config.program_path, input_path,
-                      config.output_directory, config.block_size, local_block,
-                      config.program_argument_count, config.program_arguments) < 0) {
+        if (send_task(worker_socket, &task) < 0) {
             // Once attempted, the task enters the retry queue if sending fails.
             tareas_pendientes[(inicio_pendientes + num_pendientes) % trabajadores_reservados] = task_index;
             num_pendientes++;
@@ -712,11 +741,9 @@ int main(int argc, char *argv[]) {
                 continue;
             }
 
-            int bloque;
-            const char *fichero = task_input(files, siguiente_tarea, &bloque);
+            struct map_task task = build_task(&config, files, siguiente_tarea);
             tareas_asignadas[j] = siguiente_tarea;
-            if (send_task(socket, config.program_path, fichero, config.output_directory,
-                          config.block_size, bloque, config.program_argument_count, config.program_arguments) < 0) {
+            if (send_task(socket, &task) < 0) {
                 // Si el envío falla, vuelvo a encolar la tarea y descarto el socket.
                 tareas_pendientes[(inicio_pendientes + num_pendientes) % trabajadores_reservados] = siguiente_tarea;
                 num_pendientes++;
