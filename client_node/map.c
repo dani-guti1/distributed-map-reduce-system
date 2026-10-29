@@ -185,8 +185,9 @@ static int send_all(int socket, const void *data, size_t length) {
 
 
 // ********************************************************************
-// ************* ENVIO UNA TAREA CON EL MISMO PROTOCOLO EN CADA ASIGNACION
-// Centralizo el envío para usarlo tanto con tareas nuevas como pendientes.
+// ************* TASK TRANSMISSION
+// Send the supplied task fields for initial assignments, new tasks and retries.
+// The caller prepares the fields and owns task selection, socket cleanup and retries.
 static int send_task(int s_trabajador, const char *program, const char *input_file,
                      const char *output_dir, int blocksize, int local_block,
                      int argc_program, char **program_arguments) {
@@ -289,7 +290,7 @@ static int send_task(int s_trabajador, const char *program, const char *input_fi
 
     return 0;
 }
-// ************* HASTA AQUI EL ENVIO COMPLETO DE UNA TAREA
+// ************* END OF TASK TRANSMISSION
 // ********************************************************************
 
 // ********************************************************************
@@ -465,6 +466,29 @@ static int receive_worker_endpoint(int manager_socket, struct worker_endpoint *e
 // ************* END OF WORKER ENDPOINT RECEPTION
 // ********************************************************************
 
+// ********************************************************************
+// ************* RESERVED WORKER CONNECTION
+
+// Return an open worker socket owned by the caller, or -1 if unreachable.
+// This operation does not consume or assign a task.
+static int connect_reserved_worker(const struct worker_endpoint *endpoint,
+                                   int worker_number) {
+    int worker_socket = create_socket_cln_by_addr(endpoint->address_in_network_order,
+                                                  endpoint->port_in_network_order);
+    if (worker_socket < 0) {
+        printf("[MAP] Reserved worker %d is unreachable; excluded from this job.\n",
+               worker_number);
+        return -1;
+    }
+
+    printf("[MAP] Reserved worker %d connected on socket %d.\n",
+           worker_number, worker_socket);
+    return worker_socket;
+}
+
+// ************* END OF RESERVED WORKER CONNECTION
+// ********************************************************************
+
 int main(int argc, char *argv[]) {
     struct map_config config;
     if (parse_map_arguments(argc, argv, &config) < 0) {
@@ -536,11 +560,10 @@ int main(int argc, char *argv[]) {
 
 
 
-    // *************************************************************************************
-    // ****************************** BUCLE DE ENVIO DE TAREAS *****************************
-    // *************************************************************************************
-    for(int i=0; i<trabajadores_reservados; i++){
+    // ********************************************************************
+    // ************* INITIAL TASK DISPATCH
 
+    for (int reserved_index = 0; reserved_index < trabajadores_reservados; reserved_index++) {
         struct worker_endpoint endpoint;
         // Consume every reserved endpoint, even when no initial tasks remain.
         if (receive_worker_endpoint(manager_socket, &endpoint) < 0) {
@@ -550,63 +573,41 @@ int main(int argc, char *argv[]) {
             printf("[MAP] Manager connection closed after reservation reply failure.\n");
             return 2;
         }
-
-        // ************************************************************************************************
-        // ************* AHORA DEBO CONECTARME AL TRABAJADOR CON create_socket_cln_by_addr()
-        // ************* CREO EL SOCKET CLIENTE QUE SE VA A CONECTAR AL TRABAJADOR
-        // ************* y lo CONECTO
-        // Consumimos todas las direcciones reservadas, pero solo conectamos
-        // trabajadores para los que existe una primera tarea.
-        if (tareas_left == 0) continue;
-        int s_trabajador;
-        if ((s_trabajador=create_socket_cln_by_addr(endpoint.address_in_network_order, endpoint.port_in_network_order))<0) {
-            // No consumo ninguna tarea: la recibirá el siguiente trabajador accesible.
-            printf("[MAP] TRABAJADOR RESERVADO %d INACCESIBLE. DESCARTADO PARA ESTE TRABAJO.\n", i + 1);
+        if (tareas_left == 0) {
             continue;
         }
 
-        // El índice de tarea depende de los envíos, no del número de intentos.
-        int tarea_actual = num_blocks - tareas_left;
-        int local_block;
-        input_file = task_input(files, tarea_actual, &local_block);
-        printf("[MAP] TRABAJADOR RESERVADO %d CONECTADO. ASIGNO TAREA %d: FICHERO %s, BLOQUE %d.\n", i + 1, tarea_actual + 1, input_file, local_block);
-
-        // ************* GUARDO EL SOCKET DEL TRABAJADOR EN EL ARRAY
-        // Registro el socket solo si se envía correctamente la primera tarea.
-        // ************************************************************************************************
-
-
-
-        
-
-
-        // ************************ REGISTRO Y ENVIO LA TAREA ASIGNADA
-        tareas_asignadas[trabajadores_conectados] = tarea_actual;
-        if (send_task(s_trabajador, config.program_path, input_file, config.output_directory,
-                      config.block_size, local_block, config.program_argument_count, config.program_arguments) < 0) {
-            // Una caída durante el envío también deja la tarea sin confirmar.
-            tareas_pendientes[(inicio_pendientes + num_pendientes) % trabajadores_reservados] = tarea_actual;
-            num_pendientes++;
-            printf("[MAP] TRABAJADOR CAIDO DURANTE EL ENVIO. TAREA %d PENDIENTE EN FIFO.\n", tarea_actual + 1);
-            close(s_trabajador);
-        } else {
-            sockets_trabajadores[trabajadores_conectados++] = s_trabajador;
+        int worker_socket = connect_reserved_worker(&endpoint, reserved_index + 1);
+        if (worker_socket < 0) {
+            // Connection failure leaves the next task available for another worker.
+            continue;
         }
-        // ******************************************************************************************
 
-        // ************* UNA TAREA MENOS
+        // TODO: Review task construction and normal/retry dispatch together in
+        // the next approved increment; this change only unifies transmission.
+        int task_index = num_blocks - tareas_left;
+        int local_block;
+        const char *input_path = task_input(files, task_index, &local_block);
+        printf("[MAP] Sending initial task %d: input=%s; block=%d; socket=%d.\n",
+               task_index + 1, input_path, local_block, worker_socket);
+        tareas_asignadas[trabajadores_conectados] = task_index;
+        if (send_task(worker_socket, config.program_path, input_path,
+                      config.output_directory, config.block_size, local_block,
+                      config.program_argument_count, config.program_arguments) < 0) {
+            // Once attempted, the task enters the retry queue if sending fails.
+            tareas_pendientes[(inicio_pendientes + num_pendientes) % trabajadores_reservados] = task_index;
+            num_pendientes++;
+            printf("[MAP] Initial task %d queued for retry after send failure.\n", task_index + 1);
+            close(worker_socket);
+        } else {
+            // Keep connected sockets compact, aligned with their assigned tasks.
+            sockets_trabajadores[trabajadores_conectados++] = worker_socket;
+        }
         tareas_left--;
     }
 
-
-
-
-
-    
-
-
-
-
+    // ************* END OF INITIAL TASK DISPATCH
+    // ********************************************************************
 
     // ********************************************************************
     // ************* COMPRUEBO SI HAY TRABAJADORES PARA CONTINUAR EL TRABAJO
