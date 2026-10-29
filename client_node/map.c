@@ -1,18 +1,19 @@
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <errno.h>
+#include <limits.h>
+#include <netdb.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <arpa/inet.h>
-#include <unistd.h>
+#include <string.h>
 #include <sys/stat.h>
-#include "worker.h"
-#include "manager.h"
+#include <sys/uio.h>
+#include <unistd.h>
+
 #include "common.h"
 #include "common_cln.h"
-#include <string.h>
-#include <netdb.h>
-#include <sys/uio.h>
-#include <dirent.h>
-#include <limits.h>
-#include <errno.h>
+#include "manager.h"
+#include "worker.h"
 
 // ********************************************************************
 // ************* COMMAND-LINE CONFIGURATION
@@ -32,15 +33,32 @@ struct map_config {
     char **program_arguments;
 };
 
-static int file_info(const char *f, int *is_reg_file, int *is_dir, int *is_readable, int *is_writable, int *is_executable, size_t *fsize) {
-    struct stat st;
-    if (stat(f, &st) == -1) return -1;
-    if (is_reg_file) *is_reg_file = S_ISREG(st.st_mode);
-    if (is_dir) *is_dir = S_ISDIR(st.st_mode);
-    if (is_readable) *is_readable = access(f, R_OK) == 0;
-    if (is_writable) *is_writable = access(f, W_OK) == 0;
-    if (is_executable) *is_executable = access(f, X_OK) == 0;
-    if (fsize) *fsize = st.st_size;
+// Optional output pointers let callers request only the properties they need.
+static int file_info(const char *path, int *is_regular_file, int *is_directory,
+                     int *is_readable, int *is_writable, int *is_executable,
+                     size_t *file_size) {
+    struct stat file_status;
+    if (stat(path, &file_status) == -1) {
+        return -1;
+    }
+    if (is_regular_file) {
+        *is_regular_file = S_ISREG(file_status.st_mode);
+    }
+    if (is_directory) {
+        *is_directory = S_ISDIR(file_status.st_mode);
+    }
+    if (is_readable) {
+        *is_readable = access(path, R_OK) == 0;
+    }
+    if (is_writable) {
+        *is_writable = access(path, W_OK) == 0;
+    }
+    if (is_executable) {
+        *is_executable = access(path, X_OK) == 0;
+    }
+    if (file_size) {
+        *file_size = file_status.st_size;
+    }
     return 0;
 }
 
@@ -112,84 +130,102 @@ static int parse_map_arguments(int argc, char *argv[], struct map_config *config
 // ************* INPUT COLLECTION
 
 typedef struct input_entry {
-    // La ruta permite abrir el fichero; los bloques indican cuántas tareas aporta.
+    // Owns the path; block_count is the number of tasks contributed by this file.
     char *path;
-    int blocks;
+    int block_count;
 } input_entry;
 
-static void free_inputs(input_entry *files, size_t count) {
-    // Cada ruta tiene su propia reserva de memoria.
-    for (size_t i = 0; i < count; i++) free(files[i].path);
+static void free_inputs(input_entry *files, size_t file_count) {
+    // Each path has its own allocation, independent of the entry array.
+    for (size_t file_index = 0; file_index < file_count; file_index++) {
+        free(files[file_index].path);
+    }
     free(files);
 }
 
-static int add_input(input_entry **files, size_t *count, int *total,
-                     const char *path, off_t size, int blocksize) {
-    // Los ficheros vacíos no generan tareas.
-    if (size == 0) return 0;
-    // Redondeo hacia arriba para incluir el último bloque incompleto.
-    off_t blocks = size / blocksize + (size % blocksize != 0);
-    // Compruebo que el total siga siendo representable como int.
-    if (blocks > INT_MAX - *total) {
-        fprintf(stderr, "demasiados bloques de entrada\n");
+static int add_input(input_entry **files, size_t *file_count, int *total_task_count,
+                     const char *path, off_t file_size, int block_size) {
+    // Empty files generate no tasks.
+    if (file_size == 0) {
+        return 0;
+    }
+    // Round up to include a final block smaller than block_size.
+    off_t block_count = file_size / block_size + (file_size % block_size != 0);
+    if (block_count > INT_MAX - *total_task_count) {
+        fprintf(stderr, "[MAP] Too many input blocks; task count exceeds INT_MAX.\n");
         return -1;
     }
-    // Conservo una copia de la ruta: el llamador puede liberar la original.
-    char *copy = strdup(path);
-    if (!copy) return -1;
-    // Amplío la lista; si falla, libero únicamente la copia recién creada.
-    input_entry *grown = realloc(*files, (*count + 1) * sizeof(**files));
-    if (!grown) { free(copy); return -1; }
-    // Registro el fichero y actualizo el número de ficheros y de tareas.
-    *files = grown;
-    grown[*count].path = copy;
-    grown[*count].blocks = (int) blocks;
-    (*count)++;
-    *total += (int) blocks;
+
+    // The input list owns a copy, so the caller may release the original path.
+    char *path_copy = strdup(path);
+    if (!path_copy) {
+        return -1;
+    }
+    input_entry *resized_files = realloc(*files, (*file_count + 1) * sizeof(**files));
+    if (!resized_files) {
+        free(path_copy);
+        return -1;
+    }
+    *files = resized_files;
+    resized_files[*file_count].path = path_copy;
+    resized_files[*file_count].block_count = (int) block_count;
+    (*file_count)++;
+    *total_task_count += (int) block_count;
     return 0;
 }
 
-static int collect_inputs(const char *path, int is_directory, int blocksize,
-                          input_entry **files, size_t *count, int *total) {
-    struct stat st;
-    // Si la entrada es un fichero, lo incorporo directamente.
+static int collect_inputs(const char *path, int is_directory, int block_size,
+                          input_entry **files, size_t *file_count, int *total_task_count) {
+    struct stat file_status;
     if (!is_directory) {
-        if (stat(path, &st) < 0) return -1;
-        return add_input(files, count, total, path, st.st_size, blocksize);
+        if (stat(path, &file_status) < 0) {
+            return -1;
+        }
+        return add_input(files, file_count, total_task_count, path, file_status.st_size,
+                         block_size);
     }
-    // Si es un directorio, abro su listado sin recorrer subdirectorios.
-    DIR *dir = opendir(path);
-    if (!dir) { perror("opendir entrada"); return -1; }
+
+    // Inspect only immediate entries; subdirectories do not generate tasks.
+    DIR *directory = opendir(path);
+    if (!directory) {
+        perror("[MAP] Could not open input directory");
+        return -1;
+    }
     struct dirent *entry;
     int result = 0;
-    while ((entry = readdir(dir)) != NULL) {
-        // Descarto las referencias al propio directorio y a su padre.
-        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
-        // Construyo directorio/nombre, reservando también '/' y el terminador nulo.
-        size_t length = strlen(path) + strlen(entry->d_name) + 2;
-        char *full_path = malloc(length);
-        if (!full_path) { result = -1; break; }
-        snprintf(full_path, length, "%s/%s", path, entry->d_name);
-        // Consulto el tipo y tamaño antes de decidir si genera tareas.
-        if (stat(full_path, &st) < 0) {
-            perror("stat entrada");
+    while ((entry = readdir(directory)) != NULL) {
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) {
+            continue;
+        }
+        // Reserve space for the separator and terminating NUL as well.
+        size_t path_length = strlen(path) + strlen(entry->d_name) + 2;
+        char *full_path = malloc(path_length);
+        if (!full_path) {
             result = -1;
-        } else if (S_ISREG(st.st_mode) && st.st_size > 0) {
-            // Solo incorporo ficheros regulares no vacíos y accesibles para lectura.
+            break;
+        }
+        snprintf(full_path, path_length, "%s/%s", path, entry->d_name);
+        if (stat(full_path, &file_status) < 0) {
+            perror("[MAP] Could not inspect input entry");
+            result = -1;
+        } else if (S_ISREG(file_status.st_mode) && file_status.st_size > 0) {
+            // Only readable, nonempty regular files are added.
             if (access(full_path, R_OK) < 0) {
-                perror("acceso a fichero de entrada");
+                perror("[MAP] Could not access input file for reading");
                 result = -1;
             } else {
-                result = add_input(files, count, total, full_path, st.st_size, blocksize);
+                result = add_input(files, file_count, total_task_count, full_path,
+                                   file_status.st_size, block_size);
             }
         }
-        // La lista conserva su propia copia; esta ruta temporal ya no hace falta.
-        // Los subdirectorios y otros tipos de entrada no se incorporan.
+        // Added entries keep their own copy; always release this temporary path.
         free(full_path);
-        if (result < 0) break;
+        if (result < 0) {
+            break;
+        }
     }
-    // Cierro el listado tanto al finalizar como si se interrumpió por un error.
-    closedir(dir);
+    // Release the directory stream after either completion or an error.
+    closedir(directory);
     return result;
 }
 
@@ -211,13 +247,16 @@ struct map_task {
     char **arguments;
 };
 
-static const char *task_input(const input_entry *files, int task, int *block) {
-    size_t i = 0;
-    // Descuento los bloques de los ficheros anteriores hasta localizar la tarea.
-    while (task >= files[i].blocks) task -= files[i++].blocks;
-    // El resto es el bloque dentro del fichero: la numeración vuelve a cero.
-    *block = task;
-    return files[i].path;
+// Resolve a valid global task index to its input path and file-local block index.
+static const char *task_input(const input_entry *files, int task_index, int *block_index) {
+    size_t file_index = 0;
+    // Subtract preceding files' blocks until the index falls within one file.
+    while (task_index >= files[file_index].block_count) {
+        task_index -= files[file_index].block_count;
+        file_index++;
+    }
+    *block_index = task_index;
+    return files[file_index].path;
 }
 
 // The scheduler supplies a valid global index from the collected input tasks.
@@ -346,14 +385,19 @@ static int connect_reserved_worker(const struct worker_endpoint *endpoint,
 // ********************************************************************
 // ************* TASK TRANSMISSION
 
-static int send_all(int socket, const void *data, size_t length) {
-    const char *bytes = data;
-    while (length > 0) {
-        ssize_t sent = send(socket, bytes, length, MSG_NOSIGNAL);
-        if (sent < 0 && errno == EINTR) continue;
-        if (sent <= 0) return -1;
-        bytes += sent;
-        length -= sent;
+// Complete partial writes and let the caller handle failures without SIGPIPE.
+static int send_all(int socket, const void *data, size_t remaining_bytes) {
+    const char *next_bytes = data;
+    while (remaining_bytes > 0) {
+        ssize_t sent_bytes = send(socket, next_bytes, remaining_bytes, MSG_NOSIGNAL);
+        if (sent_bytes < 0 && errno == EINTR) {
+            continue;
+        }
+        if (sent_bytes <= 0) {
+            return -1;
+        }
+        next_bytes += sent_bytes;
+        remaining_bytes -= sent_bytes;
     }
     return 0;
 }
@@ -365,8 +409,8 @@ static int send_task_string(int worker_socket, const char *value, const char *fi
     size_t string_length = strlen(value) + 1;
     // TODO: Reject lengths exceeding INT_MAX before encoding the signed protocol
     // field; length validation is deferred to a separate protocol-hardening increment.
-    int length_network_order = htonl((int) string_length);
-    if (send_all(worker_socket, &length_network_order, sizeof(int)) < 0) {
+    int length_in_network_order = htonl((int) string_length);
+    if (send_all(worker_socket, &length_in_network_order, sizeof(int)) < 0) {
         fprintf(stderr, "[MAP] Could not send %s length to socket %d: %s.\n",
                 field_name, worker_socket, strerror(errno));
         return -1;
@@ -509,7 +553,7 @@ static void disconnect_worker(struct worker_connection_and_task *worker,
 // contains only readable sockets; on failure, return -1 and preserve errno.
 static int wait_for_worker_responses(const struct worker_connection_and_task *workers,
                                      int worker_record_count, fd_set *ready_sockets) {
-    int ready_count;
+    int ready_socket_count;
     do {
         // select modifies the set, so rebuild it before every attempt.
         FD_ZERO(ready_sockets);
@@ -525,10 +569,10 @@ static int wait_for_worker_responses(const struct worker_connection_and_task *wo
                 highest_socket = worker->socket;
             }
         }
-        ready_count = select(highest_socket + 1, ready_sockets, NULL, NULL, NULL);
-    } while (ready_count < 0 && errno == EINTR);
+        ready_socket_count = select(highest_socket + 1, ready_sockets, NULL, NULL, NULL);
+    } while (ready_socket_count < 0 && errno == EINTR);
 
-    return ready_count;
+    return ready_socket_count;
 }
 
 // ************* END OF WORKER EXECUTION TRACKING
@@ -544,28 +588,27 @@ int main(int argc, char *argv[]) {
     }
 
     // Keep scheduling state separate from the original command-line configuration.
-    int nworkers = config.worker_count;
+    int worker_capacity = config.worker_count;
     const char *input_file = config.input_path;
 
     // ********************************************************************
-    // ************* PREPARO LOS FICHEROS Y EL NUMERO TOTAL DE TAREAS
+    // ************* INPUT PREPARATION
     input_entry *files = NULL;
     size_t file_count = 0;
-    int num_blocks = 0;
-    // La misma lista sirve para una entrada individual o para un directorio.
+    int total_task_count = 0;
+    // The same list represents a single input file or directory entries.
     if (collect_inputs(input_file, config.input_is_directory, config.block_size,
-                       &files, &file_count, &num_blocks) < 0) {
+                       &files, &file_count, &total_task_count) < 0) {
         free_inputs(files, file_count);
         return 1;
     }
-    // Sin bloques no hay trabajo: termino sin reservar trabajadores.
-    if (num_blocks == 0) {
+    // An empty input needs no worker reservation.
+    if (total_task_count == 0) {
         free_inputs(files, file_count);
         return 0;
     }
-    // ************* HASTA AQUI LA PREPARACION DE LAS TAREAS DE ENTRADA
+    // ************* END OF INPUT PREPARATION
     // ********************************************************************
-
 
     int manager_socket = request_worker_reservation(&config);
     if (manager_socket < 0) {
@@ -577,37 +620,29 @@ int main(int argc, char *argv[]) {
     // ********************************************************************
     // ************* WORKER RECORDS AND PENDING TASK STORAGE
     // Only records admitted after a successful initial send are used.
-    struct worker_connection_and_task workers[nworkers];
+    struct worker_connection_and_task workers[worker_capacity];
     // Each discarded worker contributes at most one pending task.
-    int pending_task_storage[nworkers];
+    int pending_task_storage[worker_capacity];
     struct pending_task_queue pending_tasks = {
         .entries = pending_task_storage,
-        .capacity = nworkers,
+        .capacity = worker_capacity,
         .head = 0,
         .count = 0
     };
     // ************* END OF WORKER RECORDS AND PENDING TASK STORAGE
     // ********************************************************************
 
-
     // ********************************************************************
     // ************* RESERVED WORKERS AND ADMITTED CONNECTIONS
     // Consume all reserved endpoints, including those whose connection fails.
-    int reserved_worker_count = nworkers;
+    int reserved_worker_count = worker_capacity;
     // Counts admitted records; disconnected records remain in the array later.
     int worker_record_count = 0;
     // ************* END OF RESERVED WORKERS AND ADMITTED CONNECTIONS
     // ********************************************************************
 
-
-    // ************* EL TOTAL SUMA LOS BLOQUES DE TODOS LOS FICHEROS DE ENTRADA
-
-    // ************* QUIERO SEPARAR DOS VARIABLES QUE INICIAN CON EL MISMO CONTENIDO
-    // ************* PERO UNA NO SE VA A MODIFICAR (num_blocks), Y OTRA SI (unassigned_task_count)
-    int unassigned_task_count = num_blocks;
-
-
-
+    // The total stays fixed; this counter tracks tasks not yet assigned.
+    int unassigned_task_count = total_task_count;
 
     // ********************************************************************
     // ************* INITIAL TASK DISPATCH
@@ -632,7 +667,7 @@ int main(int argc, char *argv[]) {
             continue;
         }
 
-        int task_index = num_blocks - unassigned_task_count;
+        int task_index = total_task_count - unassigned_task_count;
         struct map_task task = build_task(&config, files, task_index);
         printf("[MAP] Sending initial task %d: input=%s; block=%d; socket=%d.\n",
                task_index + 1, task.input_file, task.block_index, worker_socket);
@@ -656,39 +691,39 @@ int main(int argc, char *argv[]) {
     // ********************************************************************
 
     // ********************************************************************
-    // ************* COMPRUEBO SI HAY TRABAJADORES PARA CONTINUAR EL TRABAJO
-    // No llamo a mayor() ni a select() con una lista vacía de trabajadores.
+    // ************* INITIAL DISPATCH RESULT
+    // At least one connected worker is required before waiting for responses.
     if (worker_record_count == 0) {
-        printf("[MAP] SIN TRABAJADORES DISPONIBLES. TERMINO CON CODIGO 3.\n");
-        // El cierre permite al manager liberar toda la reserva del trabajo.
+        fprintf(stderr, "[MAP] No workers available; exiting with status 3.\n");
+        // Closing the manager connection releases the job reservation.
         close(manager_socket);
         free_inputs(files, file_count);
         return 3;
     }
-    // El reparto posterior utiliza únicamente los sockets realmente conectados.
-    nworkers = worker_record_count;
-    printf("[MAP] REPARTO INICIAL COMPLETADO: %d TRABAJADORES CONECTADOS; %d TAREAS POR ASIGNAR.\n", nworkers, unassigned_task_count);
-    // ************* HASTA AQUI LA COMPROBACION DEL REPARTO INICIAL
+    // Only admitted connections participate in subsequent scheduling.
+    printf("[MAP] Initial dispatch complete: %d workers connected; %d tasks unassigned.\n",
+           worker_record_count, unassigned_task_count);
+    // ************* END OF INITIAL DISPATCH RESULT
     // ********************************************************************
 
     // *************************************************************************************
-    // ***************** CONFIRMO TAREAS Y REASIGNO LAS PENDIENTES EN FIFO *******************
+    // ************************ TASK CONFIRMATION AND REASSIGNMENT *************************
     // *************************************************************************************
     // Keep record positions stable when workers become disconnected.
     int active_worker_count = worker_record_count;
-    int tareas_completadas = 0;
-    int resultado = 0;
-    while (tareas_completadas < num_blocks) {
+    int completed_task_count = 0;
+    int exit_status = 0;
+    while (completed_task_count < total_task_count) {
         if (active_worker_count == 0) {
-            printf("[MAP] SIN TRABAJADORES DISPONIBLES Y CON TRABAJO INCOMPLETO. TERMINO CON CODIGO 3.\n");
-            resultado = 3;
+            fprintf(stderr, "[MAP] No workers available with unfinished work; exiting with status 3.\n");
+            exit_status = 3;
             break;
         }
 
         fd_set ready_sockets;
         if (wait_for_worker_responses(workers, worker_record_count, &ready_sockets) < 0) {
             perror("[MAP] Could not wait for worker responses");
-            resultado = 1;
+            exit_status = 1;
             break;
         }
 
@@ -698,38 +733,45 @@ int main(int argc, char *argv[]) {
             if (worker->state == WORKER_DISCONNECTED || !FD_ISSET(socket, &ready_sockets)) {
                 continue;
             }
-            char respuesta;
-            ssize_t recibidos = recv(socket, &respuesta, sizeof(respuesta), MSG_WAITALL);
-            if (recibidos < 0 && errno == EINTR) continue;
+            char response;
+            ssize_t received_bytes = recv(socket, &response, sizeof(response), MSG_WAITALL);
+            if (received_bytes < 0 && errno == EINTR) {
+                continue;
+            }
 
             // ********************************************************************
-            // ************* DETECTO UNA CAIDA Y GUARDO SU TAREA SIN CONFIRMAR
-            if (recibidos <= 0) {
+            // ************* WORKER FAILURE AND TASK RECOVERY
+            if (received_bytes <= 0) {
                 if (worker->state == WORKER_BUSY) {
                     int task_index = worker->assigned_task_index;
                     enqueue_pending_task(&pending_tasks, task_index);
-                    printf("[MAP] TRABAJADOR CAIDO (SOCKET %d). TAREA %d GUARDADA EN FIFO; PENDIENTES: %d.\n", socket, task_index + 1, pending_tasks.count);
+                    printf("[MAP] Worker disconnected (socket %d). Task %d queued in FIFO; pending: %d.\n",
+                           socket, task_index + 1, pending_tasks.count);
                 } else {
-                    printf("[MAP] TRABAJADOR DISPONIBLE DESCONECTADO (SOCKET %d), SIN TAREA ASIGNADA.\n", socket);
+                    printf("[MAP] Available worker disconnected (socket %d), with no assigned task.\n",
+                           socket);
                 }
                 disconnect_worker(worker, &active_worker_count);
                 continue;
             }
-            // ************* HASTA AQUI LA DETECCION DE CAIDAS Y EL REGISTRO FIFO
+            // ************* END OF WORKER FAILURE AND TASK RECOVERY
             // ********************************************************************
 
             // Accept completion only for a busy worker acknowledging its assigned task.
-            if (respuesta != 'K' || worker->state != WORKER_BUSY) {
-                fprintf(stderr, "[MAP] RESPUESTA INESPERADA DEL TRABAJADOR (SOCKET %d).\n", socket);
-                resultado = 1;
+            if (response != 'K' || worker->state != WORKER_BUSY) {
+                fprintf(stderr, "[MAP] Unexpected worker response on socket %d.\n", socket);
+                exit_status = 1;
                 break;
             }
-            printf("[MAP] TAREA %d CONFIRMADA POR EL TRABAJADOR (SOCKET %d).\n", worker->assigned_task_index + 1, socket);
-            tareas_completadas++;
+            printf("[MAP] Task %d confirmed by worker on socket %d.\n",
+                   worker->assigned_task_index + 1, socket);
+            completed_task_count++;
             worker->state = WORKER_AVAILABLE;
 
-            int next_task_index = select_next_task(&pending_tasks, num_blocks,
-                                                    &unassigned_task_count, socket);
+            // ********************************************************************
+            // ************* NEXT TASK DISPATCH
+            int next_task_index = select_next_task(&pending_tasks, total_task_count,
+                                                   &unassigned_task_count, socket);
             if (next_task_index < 0) {
                 // Keep the worker connected while other tasks remain in flight.
                 continue;
@@ -741,15 +783,17 @@ int main(int argc, char *argv[]) {
             if (send_task(socket, &task) < 0) {
                 // A failed send queues the task again and disconnects this worker.
                 enqueue_pending_task(&pending_tasks, next_task_index);
-                printf("[MAP] CAIDA DURANTE EL ENVIO. TAREA %d GUARDADA EN FIFO.\n", next_task_index + 1);
+                printf("[MAP] Send failure. Task %d queued in FIFO.\n", next_task_index + 1);
                 disconnect_worker(worker, &active_worker_count);
             }
-            // ************* HASTA AQUI LA SELECCION Y EL ENVIO DE LA SIGUIENTE TAREA
+            // ************* END OF NEXT TASK DISPATCH
             // ********************************************************************
         }
-        if (resultado != 0) break;
+        if (exit_status != 0) {
+            break;
+        }
     }
-    // ************* HASTA AQUI LA CONFIRMACION Y REASIGNACION DE TAREAS
+    // ************* END OF TASK CONFIRMATION AND REASSIGNMENT
     // ********************************************************************
 
     // Close remaining connections after processing finishes, including idle workers.
@@ -759,49 +803,11 @@ int main(int argc, char *argv[]) {
     }
     close(manager_socket);
     free_inputs(files, file_count);
-    if (resultado == 0) printf("[MAP] TODAS LAS TAREAS COMPLETADAS Y CONFIRMADAS.\n");
-    return resultado;
+    if (exit_status == 0) {
+        printf("[MAP] All tasks completed and confirmed.\n");
+    }
+    return exit_status;
 }
 
 // ************* END OF MAIN EXECUTION FLOW
-// ********************************************************************
-
-// ********************************************************************
-// ************* LEGACY ARRAY HELPERS
-
-// TODO: Check external callers of mayor and eliminarElemento before removing
-// these helpers, which main no longer uses; removal is outside this reordering.
-int mayor(int arr[], int tamano) {
-    int mayor = arr[0];
-    for (int i = 1; i < tamano; i++) {
-        if (arr[i] > mayor) {
-            mayor = arr[i];
-        }
-    }
-    return mayor;
-}
-
-void eliminarElemento(int arr[], int *size, int elem) {
-
-    int posicion;
-
-    // Buscar la posicion del elemento
-    for(posicion=0; posicion < *size && arr[posicion] != elem; posicion++);
-
-    // Si no se encontro el elemento salir con error
-    if(posicion == *size){
-        fprintf(stderr, "error en eliminarElemento(): elemento no existe en el array\n");
-        return;
-    }
-
-    // Mover los elementos posteriores una posición hacia adelante
-    for (int i = posicion; i < *size - 1; i++) {
-        arr[i] = arr[i + 1];
-    }
-
-    // Reducir el tamaño del array
-    (*size)--;
-}
-
-// ************* END OF LEGACY ARRAY HELPERS
 // ********************************************************************
