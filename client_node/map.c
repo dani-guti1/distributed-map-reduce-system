@@ -521,6 +521,46 @@ static struct map_task build_task(const struct map_config *config,
 // ************* END OF TASK CONSTRUCTION
 // ********************************************************************
 
+// ********************************************************************
+// ************* TASK SELECTION AFTER WORKER CONFIRMATION
+
+// Borrows main's storage. Only entries from head through count are pending.
+// Capacity stays equal to the reservation size, even as workers disconnect.
+struct pending_task_queue {
+    int *entries;
+    int capacity;
+    int head;
+    int count;
+};
+
+// Consume the oldest pending task before advancing through unassigned input.
+// Return -1 without changing counters when no task is available. This selects
+// work only: the caller builds, sends and records the assignment afterwards.
+static int select_next_task(struct pending_task_queue *pending_tasks, int total_tasks,
+                            int *unassigned_task_count, int worker_socket) {
+    if (pending_tasks->count > 0) {
+        int task_index = pending_tasks->entries[pending_tasks->head];
+        pending_tasks->head = (pending_tasks->head + 1) % pending_tasks->capacity;
+        pending_tasks->count--;
+        printf("[MAP] Reassigning pending task %d in FIFO order to socket %d.\n",
+               task_index + 1, worker_socket);
+        return task_index;
+    }
+
+    if (*unassigned_task_count > 0) {
+        int task_index = total_tasks - *unassigned_task_count;
+        (*unassigned_task_count)--;
+        printf("[MAP] Assigning new task %d to socket %d.\n", task_index + 1, worker_socket);
+        return task_index;
+    }
+
+    printf("[MAP] Worker available and connected on socket %d.\n", worker_socket);
+    return -1;
+}
+
+// ************* END OF TASK SELECTION AFTER WORKER CONFIRMATION
+// ********************************************************************
+
 int main(int argc, char *argv[]) {
     struct map_config config;
     if (parse_map_arguments(argc, argv, &config) < 0) {
@@ -567,9 +607,13 @@ int main(int argc, char *argv[]) {
     // El valor -1 en tareas_asignadas indica un trabajador disponible y conectado.
     int tareas_asignadas[nworkers];
     // Cada trabajador se descarta una sola vez (cuando se cae): aporta como máximo una tarea a la cola.
-    int tareas_pendientes[nworkers];
-    int inicio_pendientes = 0;
-    int num_pendientes = 0;
+    int pending_task_storage[nworkers];
+    struct pending_task_queue pending_tasks = {
+        .entries = pending_task_storage,
+        .capacity = nworkers,
+        .head = 0,
+        .count = 0
+    };
     // ************* HASTA AQUI LAS ESTRUCTURAS DE SEGUIMIENTO DEL TRABAJO
     // ********************************************************************
 
@@ -586,8 +630,8 @@ int main(int argc, char *argv[]) {
     // ************* EL TOTAL SUMA LOS BLOQUES DE TODOS LOS FICHEROS DE ENTRADA
 
     // ************* QUIERO SEPARAR DOS VARIABLES QUE INICIAN CON EL MISMO CONTENIDO
-    // ************* PERO UNA NO SE VA A MODIFICAR (num_blocks), Y OTRA SI (tareas_left)
-    int tareas_left = num_blocks;
+    // ************* PERO UNA NO SE VA A MODIFICAR (num_blocks), Y OTRA SI (unassigned_task_count)
+    int unassigned_task_count = num_blocks;
 
 
 
@@ -605,7 +649,7 @@ int main(int argc, char *argv[]) {
             printf("[MAP] Manager connection closed after reservation reply failure.\n");
             return 2;
         }
-        if (tareas_left == 0) {
+        if (unassigned_task_count == 0) {
             continue;
         }
 
@@ -615,24 +659,22 @@ int main(int argc, char *argv[]) {
             continue;
         }
 
-        // TODO: Extract normal/retry task selection in a later scheduling increment;
-        // task construction is shared, while the existing selection policy stays here.
-        int task_index = num_blocks - tareas_left;
+        int task_index = num_blocks - unassigned_task_count;
         struct map_task task = build_task(&config, files, task_index);
         printf("[MAP] Sending initial task %d: input=%s; block=%d; socket=%d.\n",
                task_index + 1, task.input_file, task.block_index, worker_socket);
         tareas_asignadas[trabajadores_conectados] = task_index;
         if (send_task(worker_socket, &task) < 0) {
             // Once attempted, the task enters the retry queue if sending fails.
-            tareas_pendientes[(inicio_pendientes + num_pendientes) % trabajadores_reservados] = task_index;
-            num_pendientes++;
+            pending_tasks.entries[(pending_tasks.head + pending_tasks.count) % pending_tasks.capacity] = task_index;
+            pending_tasks.count++;
             printf("[MAP] Initial task %d queued for retry after send failure.\n", task_index + 1);
             close(worker_socket);
         } else {
             // Keep connected sockets compact, aligned with their assigned tasks.
             sockets_trabajadores[trabajadores_conectados++] = worker_socket;
         }
-        tareas_left--;
+        unassigned_task_count--;
     }
 
     // ************* END OF INITIAL TASK DISPATCH
@@ -650,7 +692,7 @@ int main(int argc, char *argv[]) {
     }
     // El reparto posterior utiliza únicamente los sockets realmente conectados.
     nworkers = trabajadores_conectados;
-    printf("[MAP] REPARTO INICIAL COMPLETADO: %d TRABAJADORES CONECTADOS; %d TAREAS POR ASIGNAR.\n", nworkers, tareas_left);
+    printf("[MAP] REPARTO INICIAL COMPLETADO: %d TRABAJADORES CONECTADOS; %d TAREAS POR ASIGNAR.\n", nworkers, unassigned_task_count);
     // ************* HASTA AQUI LA COMPROBACION DEL REPARTO INICIAL
     // ********************************************************************
 
@@ -698,9 +740,9 @@ int main(int argc, char *argv[]) {
             if (recibidos <= 0) {
                 if (tareas_asignadas[j] >= 0) {
                     int tarea = tareas_asignadas[j];
-                    tareas_pendientes[(inicio_pendientes + num_pendientes) % trabajadores_reservados] = tarea;
-                    num_pendientes++;
-                    printf("[MAP] TRABAJADOR CAIDO (SOCKET %d). TAREA %d GUARDADA EN FIFO; PENDIENTES: %d.\n", socket, tarea + 1, num_pendientes);
+                    pending_tasks.entries[(pending_tasks.head + pending_tasks.count) % pending_tasks.capacity] = tarea;
+                    pending_tasks.count++;
+                    printf("[MAP] TRABAJADOR CAIDO (SOCKET %d). TAREA %d GUARDADA EN FIFO; PENDIENTES: %d.\n", socket, tarea + 1, pending_tasks.count);
                 } else {
                     printf("[MAP] TRABAJADOR DISPONIBLE DESCONECTADO (SOCKET %d), SIN TAREA ASIGNADA.\n", socket);
                 }
@@ -723,31 +765,20 @@ int main(int argc, char *argv[]) {
             tareas_completadas++;
             tareas_asignadas[j] = -1;
 
-            // ********************************************************************
-            // ************* PRIORIZO LA TAREA PENDIENTE MAS ANTIGUA SOBRE LA ENTRADA
-            int siguiente_tarea;
-            if (num_pendientes > 0) {
-                siguiente_tarea = tareas_pendientes[inicio_pendientes];
-                inicio_pendientes = (inicio_pendientes + 1) % trabajadores_reservados;
-                num_pendientes--;
-                printf("[MAP] REASIGNO TAREA PENDIENTE %d EN FIFO AL SOCKET %d.\n", siguiente_tarea + 1, socket);
-            } else if (tareas_left > 0) {
-                siguiente_tarea = num_blocks - tareas_left;
-                tareas_left--;
-                printf("[MAP] ASIGNO NUEVA TAREA %d AL SOCKET %d.\n", siguiente_tarea + 1, socket);
-            } else {
-                // Lo mantengo conectado: podrá reutilizarse en el siguiente incremento.
-                printf("[MAP] TRABAJADOR DISPONIBLE Y CONECTADO (SOCKET %d).\n", socket);
+            int next_task_index = select_next_task(&pending_tasks, num_blocks,
+                                                    &unassigned_task_count, socket);
+            if (next_task_index < 0) {
+                // Keep the worker connected while other tasks remain in flight.
                 continue;
             }
 
-            struct map_task task = build_task(&config, files, siguiente_tarea);
-            tareas_asignadas[j] = siguiente_tarea;
+            struct map_task task = build_task(&config, files, next_task_index);
+            tareas_asignadas[j] = next_task_index;
             if (send_task(socket, &task) < 0) {
                 // Si el envío falla, vuelvo a encolar la tarea y descarto el socket.
-                tareas_pendientes[(inicio_pendientes + num_pendientes) % trabajadores_reservados] = siguiente_tarea;
-                num_pendientes++;
-                printf("[MAP] CAIDA DURANTE EL ENVIO. TAREA %d GUARDADA EN FIFO.\n", siguiente_tarea + 1);
+                pending_tasks.entries[(pending_tasks.head + pending_tasks.count) % pending_tasks.capacity] = next_task_index;
+                pending_tasks.count++;
+                printf("[MAP] CAIDA DURANTE EL ENVIO. TAREA %d GUARDADA EN FIFO.\n", next_task_index + 1);
                 close(socket);
                 sockets_trabajadores[j] = -1;
                 tareas_asignadas[j] = -1;
