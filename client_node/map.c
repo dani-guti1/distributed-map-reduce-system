@@ -522,7 +522,7 @@ static struct map_task build_task(const struct map_config *config,
 // ********************************************************************
 
 // ********************************************************************
-// ************* TASK SELECTION AFTER WORKER CONFIRMATION
+// ************* TASK SCHEDULING
 
 // Borrows main's storage. Only entries from head through count are pending.
 // Capacity stays equal to the reservation size, even as workers disconnect.
@@ -532,6 +532,15 @@ struct pending_task_queue {
     int head;
     int count;
 };
+
+// Append at the tail so older failed tasks keep their retry priority.
+// Requires available capacity: each discarded worker contributes at most one
+// pending task, and the queue has one slot per originally reserved worker.
+static void enqueue_pending_task(struct pending_task_queue *pending_tasks, int task_index) {
+    int tail_index = (pending_tasks->head + pending_tasks->count) % pending_tasks->capacity;
+    pending_tasks->entries[tail_index] = task_index;
+    pending_tasks->count++;
+}
 
 // Consume the oldest pending task before advancing through unassigned input.
 // Return -1 without changing counters when no task is available. This selects
@@ -558,7 +567,7 @@ static int select_next_task(struct pending_task_queue *pending_tasks, int total_
     return -1;
 }
 
-// ************* END OF TASK SELECTION AFTER WORKER CONFIRMATION
+// ************* END OF TASK SCHEDULING
 // ********************************************************************
 
 int main(int argc, char *argv[]) {
@@ -666,8 +675,7 @@ int main(int argc, char *argv[]) {
         tareas_asignadas[trabajadores_conectados] = task_index;
         if (send_task(worker_socket, &task) < 0) {
             // Once attempted, the task enters the retry queue if sending fails.
-            pending_tasks.entries[(pending_tasks.head + pending_tasks.count) % pending_tasks.capacity] = task_index;
-            pending_tasks.count++;
+            enqueue_pending_task(&pending_tasks, task_index);
             printf("[MAP] Initial task %d queued for retry after send failure.\n", task_index + 1);
             close(worker_socket);
         } else {
@@ -740,8 +748,7 @@ int main(int argc, char *argv[]) {
             if (recibidos <= 0) {
                 if (tareas_asignadas[j] >= 0) {
                     int tarea = tareas_asignadas[j];
-                    pending_tasks.entries[(pending_tasks.head + pending_tasks.count) % pending_tasks.capacity] = tarea;
-                    pending_tasks.count++;
+                    enqueue_pending_task(&pending_tasks, tarea);
                     printf("[MAP] TRABAJADOR CAIDO (SOCKET %d). TAREA %d GUARDADA EN FIFO; PENDIENTES: %d.\n", socket, tarea + 1, pending_tasks.count);
                 } else {
                     printf("[MAP] TRABAJADOR DISPONIBLE DESCONECTADO (SOCKET %d), SIN TAREA ASIGNADA.\n", socket);
@@ -776,8 +783,7 @@ int main(int argc, char *argv[]) {
             tareas_asignadas[j] = next_task_index;
             if (send_task(socket, &task) < 0) {
                 // Si el envío falla, vuelvo a encolar la tarea y descarto el socket.
-                pending_tasks.entries[(pending_tasks.head + pending_tasks.count) % pending_tasks.capacity] = next_task_index;
-                pending_tasks.count++;
+                enqueue_pending_task(&pending_tasks, next_task_index);
                 printf("[MAP] CAIDA DURANTE EL ENVIO. TAREA %d GUARDADA EN FIFO.\n", next_task_index + 1);
                 close(socket);
                 sockets_trabajadores[j] = -1;
