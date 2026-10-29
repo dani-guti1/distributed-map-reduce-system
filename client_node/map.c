@@ -587,6 +587,21 @@ struct worker_connection_and_task {
     int assigned_task_index;
 };
 
+// Release an admitted connection and remove it from the active count once.
+// The caller handles any unfinished task before disconnecting the worker.
+// Already disconnected records are unchanged, including the active count.
+static void disconnect_worker(struct worker_connection_and_task *worker,
+                              int *active_worker_count) {
+    if (worker->state == WORKER_DISCONNECTED) {
+        return;
+    }
+
+    close(worker->socket);
+    worker->socket = -1;
+    worker->state = WORKER_DISCONNECTED;
+    (*active_worker_count)--;
+}
+
 // Wait for readable sockets, which may indicate a reply or a disconnection.
 // Requires at least one connected worker with a descriptor valid for fd_set.
 // Borrows worker records without modifying them. On success, ready_sockets
@@ -793,10 +808,7 @@ int main(int argc, char *argv[]) {
                 } else {
                     printf("[MAP] TRABAJADOR DISPONIBLE DESCONECTADO (SOCKET %d), SIN TAREA ASIGNADA.\n", socket);
                 }
-                close(socket);
-                worker->socket = -1;
-                worker->state = WORKER_DISCONNECTED;
-                active_worker_count--;
+                disconnect_worker(worker, &active_worker_count);
                 continue;
             }
             // ************* HASTA AQUI LA DETECCION DE CAIDAS Y EL REGISTRO FIFO
@@ -826,10 +838,7 @@ int main(int argc, char *argv[]) {
                 // A failed send queues the task again and disconnects this worker.
                 enqueue_pending_task(&pending_tasks, next_task_index);
                 printf("[MAP] CAIDA DURANTE EL ENVIO. TAREA %d GUARDADA EN FIFO.\n", next_task_index + 1);
-                close(socket);
-                worker->socket = -1;
-                worker->state = WORKER_DISCONNECTED;
-                active_worker_count--;
+                disconnect_worker(worker, &active_worker_count);
             }
             // ************* HASTA AQUI LA SELECCION Y EL ENVIO DE LA SIGUIENTE TAREA
             // ********************************************************************
@@ -842,11 +851,7 @@ int main(int argc, char *argv[]) {
     // Close remaining connections after processing finishes, including idle workers.
     for (int worker_index = 0; worker_index < worker_record_count; worker_index++) {
         struct worker_connection_and_task *worker = &workers[worker_index];
-        if (worker->state != WORKER_DISCONNECTED) {
-            close(worker->socket);
-            worker->socket = -1;
-            worker->state = WORKER_DISCONNECTED;
-        }
+        disconnect_worker(worker, &active_worker_count);
     }
     close(manager_socket);
     free_inputs(files, file_count);
