@@ -587,6 +587,34 @@ struct worker_connection_and_task {
     int assigned_task_index;
 };
 
+// Wait for readable sockets, which may indicate a reply or a disconnection.
+// Requires at least one connected worker with a descriptor valid for fd_set.
+// Borrows worker records without modifying them. On success, ready_sockets
+// contains only readable sockets; on failure, return -1 and preserve errno.
+static int wait_for_worker_responses(const struct worker_connection_and_task *workers,
+                                     int worker_record_count, fd_set *ready_sockets) {
+    int ready_count;
+    do {
+        // select modifies the set, so rebuild it before every attempt.
+        FD_ZERO(ready_sockets);
+        int highest_socket = -1;
+        for (int worker_index = 0; worker_index < worker_record_count; worker_index++) {
+            const struct worker_connection_and_task *worker = &workers[worker_index];
+            if (worker->state == WORKER_DISCONNECTED) {
+                continue;
+            }
+            // Available workers remain monitored to detect their disconnection.
+            FD_SET(worker->socket, ready_sockets);
+            if (worker->socket > highest_socket) {
+                highest_socket = worker->socket;
+            }
+        }
+        ready_count = select(highest_socket + 1, ready_sockets, NULL, NULL, NULL);
+    } while (ready_count < 0 && errno == EINTR);
+
+    return ready_count;
+}
+
 // ************* END OF WORKER EXECUTION TRACKING
 // ********************************************************************
 
@@ -738,23 +766,9 @@ int main(int argc, char *argv[]) {
             break;
         }
 
-        // Monitor connected workers, including those waiting without a task.
-        fd_set disponibles;
-        FD_ZERO(&disponibles);
-        int socket_mayor = -1;
-        for (int worker_index = 0; worker_index < worker_record_count; worker_index++) {
-            struct worker_connection_and_task *worker = &workers[worker_index];
-            int socket = worker->socket;
-            if (worker->state == WORKER_DISCONNECTED) {
-                continue;
-            }
-            FD_SET(socket, &disponibles);
-            if (socket > socket_mayor) socket_mayor = socket;
-        }
-        int listos = select(socket_mayor + 1, &disponibles, NULL, NULL, NULL);
-        if (listos < 0) {
-            if (errno == EINTR) continue;
-            perror("error en select esperando confirmaciones de tareas");
+        fd_set ready_sockets;
+        if (wait_for_worker_responses(workers, worker_record_count, &ready_sockets) < 0) {
+            perror("[MAP] Could not wait for worker responses");
             resultado = 1;
             break;
         }
@@ -762,7 +776,7 @@ int main(int argc, char *argv[]) {
         for (int worker_index = 0; worker_index < worker_record_count; worker_index++) {
             struct worker_connection_and_task *worker = &workers[worker_index];
             int socket = worker->socket;
-            if (worker->state == WORKER_DISCONNECTED || !FD_ISSET(socket, &disponibles)) {
+            if (worker->state == WORKER_DISCONNECTED || !FD_ISSET(socket, &ready_sockets)) {
                 continue;
             }
             char respuesta;
