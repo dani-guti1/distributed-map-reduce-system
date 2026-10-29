@@ -198,104 +198,64 @@ struct map_task {
     char **arguments;
 };
 
+// The wire length includes the terminating NUL and is sent in network byte order.
+// Borrows the string and socket. Return -1 on either send failure; the caller
+// handles connection cleanup and task retries.
+static int send_task_string(int worker_socket, const char *value, const char *field_name) {
+    size_t string_length = strlen(value) + 1;
+    // TODO: Reject lengths exceeding INT_MAX before encoding the signed protocol
+    // field; length validation is deferred to a separate protocol-hardening increment.
+    int length_network_order = htonl((int) string_length);
+    if (send_all(worker_socket, &length_network_order, sizeof(int)) < 0) {
+        fprintf(stderr, "[MAP] Could not send %s length to socket %d: %s.\n",
+                field_name, worker_socket, strerror(errno));
+        return -1;
+    }
+    if (send_all(worker_socket, value, string_length) < 0) {
+        fprintf(stderr, "[MAP] Could not send %s contents to socket %d: %s.\n",
+                field_name, worker_socket, strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
 // Send the supplied task fields for initial assignments, new tasks and retries.
 // The caller prepares the fields and owns task selection, socket cleanup and retries.
 static int send_task(int worker_socket, const struct map_task *task) {
-    // ************************ ENVIO AL TRABAJADOR EL NOMBRE DEL PROGRAMA ****************************
-    // ************* ENVIO AL TRABAJADOR LA LONGITUD DEL STRING QUE VA A RECIBIR
-    int len_program = strlen(task->program) + 1; // para incluir el \n
-    len_program = htonl(len_program); // lo paso a formato red
-    if (send_all(worker_socket, &len_program, sizeof(int))<0) {
-        perror("[Maestro] -conectado con Trabajador- Error en write de la LONGITUD del String que va a mandar. El String que contiene el PROGRAMA"); return -1;
+    // Preserve the field order expected by the worker's receive_task.
+    if (send_task_string(worker_socket, task->program, "program") < 0 ||
+        send_task_string(worker_socket, task->input_file, "input file") < 0 ||
+        send_task_string(worker_socket, task->output_directory, "output directory") < 0) {
+        return -1;
     }
-    // ************* ENVIO AL TRABAJADOR EL NOMBRE DEL PROGRAMA
-    // no se usa & porque ya es un puntero
-    if (send_all(worker_socket, task->program, strlen(task->program) + 1)<0) {
-        perror("[Maestro] -conectado con Trabajador- Error en write del STRING que va a mandar. El String que contiene el PROGRAMA"); return -1;
+
+    int block_size_in_network_order = htonl(task->block_size);
+    if (send_all(worker_socket, &block_size_in_network_order, sizeof(int)) < 0) {
+        perror("[MAP] Could not send task block size");
+        return -1;
     }
-    // *****************************************************************************************
 
-
-
-    // ************************ ENVIO AL TRABAJADOR EL NOMBRE DEL FICHERO DE ENTRADA *************************
-    // ************* ENVIO AL TRABAJADOR LA LONGITUD DEL STRING QUE VA A RECIBIR
-    int len_input_file = strlen(task->input_file) + 1; // para incluir el \n
-    len_input_file = htonl(len_input_file); // lo paso a formato red
-    if (send_all(worker_socket, &len_input_file, sizeof(int))<0) {
-        perror("[Maestro] -conectado con Trabajador- Error en write de la LONGITUD del String que va a mandar. El String que contiene el INPUT FILE"); return -1;
+    // The worker needs the block index within this file, not the global task index.
+    int block_index_in_network_order = htonl(task->block_index);
+    if (send_all(worker_socket, &block_index_in_network_order, sizeof(int)) < 0) {
+        perror("[MAP] Could not send task block index");
+        return -1;
     }
-    // ************* ENVIO AL TRABAJADOR EL NOMBRE DEL INPUT FILE
-    // no se usa & porque ya es un puntero
-    if (send_all(worker_socket, task->input_file, strlen(task->input_file) + 1)<0) {
-        perror("[Maestro] -conectado con Trabajador- Error en write del STRING que va a mandar. El String que contiene el INPUT FILE"); return -1;
+
+    int argument_count_in_network_order = htonl(task->argument_count);
+    if (send_all(worker_socket, &argument_count_in_network_order, sizeof(int)) < 0) {
+        perror("[MAP] Could not send task argument count");
+        return -1;
     }
-    // *********************************************************************************************
 
-
-
-    // ************************ ENVIO AL TRABAJADOR EL NOMBRE DEL DIRECTORIO DE SALIDA *************************
-    // ************* ENVIO AL TRABAJADOR LA LONGITUD DEL STRING QUE VA A RECIBIR
-    int len_output_dir = strlen(task->output_directory) + 1; // para incluir el \n
-    len_output_dir = htonl(len_output_dir); // lo paso a formato red
-    if (send_all(worker_socket, &len_output_dir, sizeof(int))<0) {
-        perror("[Maestro] -conectado con Trabajador- Error en write de la LONGITUD del String que va a mandar. El String que contiene el OUTPUT DIRECTORY"); return -1;
-    }
-    // ************* ENVIO AL TRABAJADOR EL NOMBRE DEL OUTPUT DIRECTORY
-    // no se usa & porque ya es un puntero
-    if (send_all(worker_socket, task->output_directory, strlen(task->output_directory) + 1)<0) {
-        perror("[Maestro] -conectado con Trabajador- Error en write del STRING que va a mandar. El String que contiene el OUTPUT DIRECTORY"); return -1;
-    }
-    // *********************************************************************************************
-
-
-
-    // ************************ ENVIO AL TRABAJADOR EL TAMANO DE BLOQUE ****************************
-    int block_size_network_order = htonl(task->block_size); // lo paso a formato red
-    if (send_all(worker_socket, &block_size_network_order, sizeof(int))<0) {
-        perror("[Maestro] -conectado con Trabajador- Error en write del TAMANO DE BLOQUE"); return -1;
-    }
-    // *********************************************************************************************
-
-
-
-    // ************************ ENVIO AL TRABAJADOR EL NUMERO DE BLOQUE ****************************
-    // Envío el bloque relativo al fichero, no el índice global de la tarea.
-    int num_bloque = task->block_index;
-    num_bloque = htonl(num_bloque); // lo paso a formato red
-    if (send_all(worker_socket, &num_bloque, sizeof(int))<0) {
-        perror("[Maestro] -conectado con Trabajador- Error en write del NUMERO DE BLOQUE"); return -1;
-    }
-    // *********************************************************************************************
-
-
-
-    // ************************ ENVIO AL TRABAJADOR EL NÚMERO DE ARGUMENTOS DE PROGRAM *************
-    int argument_count_network_order = htonl(task->argument_count); // lo paso a formato red
-    if (send_all(worker_socket, &argument_count_network_order, sizeof(int))<0) {
-        perror("[Maestro] -conectado con Trabajador- Error en write del NUMERO DE ARGUMENTOS"); return -1;
-    }
-    // *********************************************************************************************
-
-
-
-    // ************************ BUCLE DE ENVIO DE ARGUMENTOS ***************************************
-    for(int i=0; i < task->argument_count; i++){
-        // ************************ ENVIO AL TRABAJADOR EL NOMBRE DEL ARGUMENTO ********************
-        // ************* ENVIO AL TRABAJADOR LA LONGITUD DEL STRING QUE VA A RECIBIR
-        int len_argumento = strlen(task->arguments[i]) + 1; // Include the terminating NUL.
-        len_argumento = htonl(len_argumento); // lo paso a formato red
-        if (send_all(worker_socket, &len_argumento, sizeof(int))<0) {
-            perror("[Maestro] -conectado con Trabajador- Error en write de la LONGITUD del String que va a mandar. El String que contiene el ARGUMENTO"); return -1;
+    for (int argument_index = 0; argument_index < task->argument_count; argument_index++) {
+        if (send_task_string(worker_socket, task->arguments[argument_index],
+                             "program argument") < 0) {
+            fprintf(stderr, "[MAP] Failed to send argument %d of %d for block %d.\n",
+                    argument_index + 1, task->argument_count, task->block_index);
+            return -1;
         }
-        // ************* ENVIO AL TRABAJADOR EL NOMBRE DEL ARGUMENTO
-        // no se usa & porque ya es un puntero
-        if (send_all(worker_socket, task->arguments[i], strlen(task->arguments[i]) + 1)<0) {
-            perror("[Maestro] -conectado con Trabajador- Error en write del STRING que va a mandar. El String que contiene el ARGUMENTO"); return -1;
-        }
-        // *****************************************************************************************
     }
-    // *********************************************************************************************
-
     return 0;
 }
 // ************* END OF TASK TRANSMISSION
