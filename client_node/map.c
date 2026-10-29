@@ -14,253 +14,6 @@
 #include <limits.h>
 #include <errno.h>
 
-// ************* REPRESENTO CADA FICHERO DE ENTRADA Y SUS BLOQUES
-typedef struct input_entry {
-    // La ruta permite abrir el fichero; los bloques indican cuántas tareas aporta.
-    char *path;
-    int blocks;
-} input_entry;
-// ********************************************************************
-
-
-// ************************ LIBERO LA LISTA DE FICHEROS DE ENTRADA
-static void free_inputs(input_entry *files, size_t count) {
-    // Cada ruta tiene su propia reserva de memoria.
-    for (size_t i = 0; i < count; i++) free(files[i].path);
-    free(files);
-}
-// ******************************************************************************************
-
-
-// ********************************************************************
-// ************* INCORPORO UN FICHERO A LA LISTA DE ENTRADA
-static int add_input(input_entry **files, size_t *count, int *total,
-                     const char *path, off_t size, int blocksize) {
-    // Los ficheros vacíos no generan tareas.
-    if (size == 0) return 0;
-    // Redondeo hacia arriba para incluir el último bloque incompleto.
-    off_t blocks = size / blocksize + (size % blocksize != 0);
-    // Compruebo que el total siga siendo representable como int.
-    if (blocks > INT_MAX - *total) {
-        fprintf(stderr, "demasiados bloques de entrada\n");
-        return -1;
-    }
-    // Conservo una copia de la ruta: el llamador puede liberar la original.
-    char *copy = strdup(path);
-    if (!copy) return -1;
-    // Amplío la lista; si falla, libero únicamente la copia recién creada.
-    input_entry *grown = realloc(*files, (*count + 1) * sizeof(**files));
-    if (!grown) { free(copy); return -1; }
-    // Registro el fichero y actualizo el número de ficheros y de tareas.
-    *files = grown;
-    grown[*count].path = copy;
-    grown[*count].blocks = (int) blocks;
-    (*count)++;
-    *total += (int) blocks;
-    return 0;
-}
-// ************* HASTA AQUI LA INCORPORACION DEL FICHERO
-// ********************************************************************
-
-
-// ************************ TRADUZCO UNA TAREA GLOBAL A FICHERO Y BLOQUE LOCAL
-static const char *task_input(const input_entry *files, int task, int *block) {
-    size_t i = 0;
-    // Descuento los bloques de los ficheros anteriores hasta localizar la tarea.
-    while (task >= files[i].blocks) task -= files[i++].blocks;
-    // El resto es el bloque dentro del fichero: la numeración vuelve a cero.
-    *block = task;
-    return files[i].path;
-}
-// ******************************************************************************************
-
-
-// *************************************************************************************
-// ********************* RECOJO LOS FICHEROS QUE GENERARAN TAREAS **********************
-// *************************************************************************************
-static int collect_inputs(const char *path, int is_directory, int blocksize,
-                          input_entry **files, size_t *count, int *total) {
-    struct stat st;
-    // Si la entrada es un fichero, lo incorporo directamente.
-    if (!is_directory) {
-        if (stat(path, &st) < 0) return -1;
-        return add_input(files, count, total, path, st.st_size, blocksize);
-    }
-    // Si es un directorio, abro su listado sin recorrer subdirectorios.
-    DIR *dir = opendir(path);
-    if (!dir) { perror("opendir entrada"); return -1; }
-    struct dirent *entry;
-    int result = 0;
-    while ((entry = readdir(dir)) != NULL) {
-        // Descarto las referencias al propio directorio y a su padre.
-        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
-        // Construyo directorio/nombre, reservando también '/' y el terminador nulo.
-        size_t length = strlen(path) + strlen(entry->d_name) + 2;
-        char *full_path = malloc(length);
-        if (!full_path) { result = -1; break; }
-        snprintf(full_path, length, "%s/%s", path, entry->d_name);
-        // Consulto el tipo y tamaño antes de decidir si genera tareas.
-        if (stat(full_path, &st) < 0) {
-            perror("stat entrada");
-            result = -1;
-        } else if (S_ISREG(st.st_mode) && st.st_size > 0) {
-            // Solo incorporo ficheros regulares no vacíos y accesibles para lectura.
-            if (access(full_path, R_OK) < 0) {
-                perror("acceso a fichero de entrada");
-                result = -1;
-            } else {
-                result = add_input(files, count, total, full_path, st.st_size, blocksize);
-            }
-        }
-        // La lista conserva su propia copia; esta ruta temporal ya no hace falta.
-        // Los subdirectorios y otros tipos de entrada no se incorporan.
-        free(full_path);
-        if (result < 0) break;
-    }
-    // Cierro el listado tanto al finalizar como si se interrumpió por un error.
-    closedir(dir);
-    return result;
-}
-// ************* HASTA AQUI LA RECOGIDA DE FICHEROS DE ENTRADA
-// ********************************************************************
-
-
-static int file_info(const char *f, int *is_reg_file, int *is_dir, int *is_readable, int *is_writable, int *is_executable, size_t *fsize) {
-    struct stat st;
-    if (stat(f, &st) == -1) return -1;
-    if (is_reg_file) *is_reg_file = S_ISREG(st.st_mode);
-    if (is_dir) *is_dir = S_ISDIR(st.st_mode);
-    if (is_readable) *is_readable = access(f, R_OK) == 0;
-    if (is_writable) *is_writable = access(f, W_OK) == 0;
-    if (is_executable) *is_executable = access(f, X_OK) == 0;
-    if (fsize) *fsize = st.st_size;
-    return 0;
-}
-
-int mayor(int arr[], int tamano) {
-    int mayor = arr[0];
-    for (int i = 1; i < tamano; i++) {
-        if (arr[i] > mayor) {
-            mayor = arr[i];
-        }
-    }
-    return mayor;
-}
-
-void eliminarElemento(int arr[], int *size, int elem) {
-    
-    int posicion;
-
-    // Buscar la posicion del elemento
-    for(posicion=0; posicion < *size && arr[posicion] != elem; posicion++);
-
-    // Si no se encontro el elemento salir con error
-    if(posicion == *size){
-        fprintf(stderr, "error en eliminarElemento(): elemento no existe en el array\n"); 
-        return; 
-    }
-
-    // Mover los elementos posteriores una posición hacia adelante
-    for (int i = posicion; i < *size - 1; i++) {
-        arr[i] = arr[i + 1];
-    }
-
-    // Reducir el tamaño del array
-    (*size)--;
-}
-
-// ************************ ENVIO TODOS LOS BYTES SIN TERMINAR POR SIGPIPE
-static int send_all(int socket, const void *data, size_t length) {
-    const char *bytes = data;
-    while (length > 0) {
-        ssize_t sent = send(socket, bytes, length, MSG_NOSIGNAL);
-        if (sent < 0 && errno == EINTR) continue;
-        if (sent <= 0) return -1;
-        bytes += sent;
-        length -= sent;
-    }
-    return 0;
-}
-// ******************************************************************************************
-
-
-// ********************************************************************
-// ************* TASK TRANSMISSION
-// Prepared task data borrows strings from configuration and the input list.
-// Those owners must remain alive until transmission finishes.
-struct map_task {
-    const char *program;
-    const char *input_file;
-    const char *output_directory;
-    int block_size;
-    int block_index;
-    int argument_count;
-    char **arguments;
-};
-
-// The wire length includes the terminating NUL and is sent in network byte order.
-// Borrows the string and socket. Return -1 on either send failure; the caller
-// handles connection cleanup and task retries.
-static int send_task_string(int worker_socket, const char *value, const char *field_name) {
-    size_t string_length = strlen(value) + 1;
-    // TODO: Reject lengths exceeding INT_MAX before encoding the signed protocol
-    // field; length validation is deferred to a separate protocol-hardening increment.
-    int length_network_order = htonl((int) string_length);
-    if (send_all(worker_socket, &length_network_order, sizeof(int)) < 0) {
-        fprintf(stderr, "[MAP] Could not send %s length to socket %d: %s.\n",
-                field_name, worker_socket, strerror(errno));
-        return -1;
-    }
-    if (send_all(worker_socket, value, string_length) < 0) {
-        fprintf(stderr, "[MAP] Could not send %s contents to socket %d: %s.\n",
-                field_name, worker_socket, strerror(errno));
-        return -1;
-    }
-    return 0;
-}
-
-// Send the supplied task fields for initial assignments, new tasks and retries.
-// The caller prepares the fields and owns task selection, socket cleanup and retries.
-static int send_task(int worker_socket, const struct map_task *task) {
-    // Preserve the field order expected by the worker's receive_task.
-    if (send_task_string(worker_socket, task->program, "program") < 0 ||
-        send_task_string(worker_socket, task->input_file, "input file") < 0 ||
-        send_task_string(worker_socket, task->output_directory, "output directory") < 0) {
-        return -1;
-    }
-
-    int block_size_in_network_order = htonl(task->block_size);
-    if (send_all(worker_socket, &block_size_in_network_order, sizeof(int)) < 0) {
-        perror("[MAP] Could not send task block size");
-        return -1;
-    }
-
-    // The worker needs the block index within this file, not the global task index.
-    int block_index_in_network_order = htonl(task->block_index);
-    if (send_all(worker_socket, &block_index_in_network_order, sizeof(int)) < 0) {
-        perror("[MAP] Could not send task block index");
-        return -1;
-    }
-
-    int argument_count_in_network_order = htonl(task->argument_count);
-    if (send_all(worker_socket, &argument_count_in_network_order, sizeof(int)) < 0) {
-        perror("[MAP] Could not send task argument count");
-        return -1;
-    }
-
-    for (int argument_index = 0; argument_index < task->argument_count; argument_index++) {
-        if (send_task_string(worker_socket, task->arguments[argument_index],
-                             "program argument") < 0) {
-            fprintf(stderr, "[MAP] Failed to send argument %d of %d for block %d.\n",
-                    argument_index + 1, task->argument_count, task->block_index);
-            return -1;
-        }
-    }
-    return 0;
-}
-// ************* END OF TASK TRANSMISSION
-// ********************************************************************
-
 // ********************************************************************
 // ************* COMMAND-LINE CONFIGURATION
 
@@ -278,6 +31,18 @@ struct map_config {
     int program_argument_count;
     char **program_arguments;
 };
+
+static int file_info(const char *f, int *is_reg_file, int *is_dir, int *is_readable, int *is_writable, int *is_executable, size_t *fsize) {
+    struct stat st;
+    if (stat(f, &st) == -1) return -1;
+    if (is_reg_file) *is_reg_file = S_ISREG(st.st_mode);
+    if (is_dir) *is_dir = S_ISDIR(st.st_mode);
+    if (is_readable) *is_readable = access(f, R_OK) == 0;
+    if (is_writable) *is_writable = access(f, W_OK) == 0;
+    if (is_executable) *is_executable = access(f, X_OK) == 0;
+    if (fsize) *fsize = st.st_size;
+    return 0;
+}
 
 // Preserve the existing type/access checks. Record the input type before
 // inspecting the output directory, so directory input keeps its own state.
@@ -344,7 +109,140 @@ static int parse_map_arguments(int argc, char *argv[], struct map_config *config
 // ********************************************************************
 
 // ********************************************************************
-// ************* WORKER RESERVATION REQUEST
+// ************* INPUT COLLECTION
+
+typedef struct input_entry {
+    // La ruta permite abrir el fichero; los bloques indican cuántas tareas aporta.
+    char *path;
+    int blocks;
+} input_entry;
+
+static void free_inputs(input_entry *files, size_t count) {
+    // Cada ruta tiene su propia reserva de memoria.
+    for (size_t i = 0; i < count; i++) free(files[i].path);
+    free(files);
+}
+
+static int add_input(input_entry **files, size_t *count, int *total,
+                     const char *path, off_t size, int blocksize) {
+    // Los ficheros vacíos no generan tareas.
+    if (size == 0) return 0;
+    // Redondeo hacia arriba para incluir el último bloque incompleto.
+    off_t blocks = size / blocksize + (size % blocksize != 0);
+    // Compruebo que el total siga siendo representable como int.
+    if (blocks > INT_MAX - *total) {
+        fprintf(stderr, "demasiados bloques de entrada\n");
+        return -1;
+    }
+    // Conservo una copia de la ruta: el llamador puede liberar la original.
+    char *copy = strdup(path);
+    if (!copy) return -1;
+    // Amplío la lista; si falla, libero únicamente la copia recién creada.
+    input_entry *grown = realloc(*files, (*count + 1) * sizeof(**files));
+    if (!grown) { free(copy); return -1; }
+    // Registro el fichero y actualizo el número de ficheros y de tareas.
+    *files = grown;
+    grown[*count].path = copy;
+    grown[*count].blocks = (int) blocks;
+    (*count)++;
+    *total += (int) blocks;
+    return 0;
+}
+
+static int collect_inputs(const char *path, int is_directory, int blocksize,
+                          input_entry **files, size_t *count, int *total) {
+    struct stat st;
+    // Si la entrada es un fichero, lo incorporo directamente.
+    if (!is_directory) {
+        if (stat(path, &st) < 0) return -1;
+        return add_input(files, count, total, path, st.st_size, blocksize);
+    }
+    // Si es un directorio, abro su listado sin recorrer subdirectorios.
+    DIR *dir = opendir(path);
+    if (!dir) { perror("opendir entrada"); return -1; }
+    struct dirent *entry;
+    int result = 0;
+    while ((entry = readdir(dir)) != NULL) {
+        // Descarto las referencias al propio directorio y a su padre.
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        // Construyo directorio/nombre, reservando también '/' y el terminador nulo.
+        size_t length = strlen(path) + strlen(entry->d_name) + 2;
+        char *full_path = malloc(length);
+        if (!full_path) { result = -1; break; }
+        snprintf(full_path, length, "%s/%s", path, entry->d_name);
+        // Consulto el tipo y tamaño antes de decidir si genera tareas.
+        if (stat(full_path, &st) < 0) {
+            perror("stat entrada");
+            result = -1;
+        } else if (S_ISREG(st.st_mode) && st.st_size > 0) {
+            // Solo incorporo ficheros regulares no vacíos y accesibles para lectura.
+            if (access(full_path, R_OK) < 0) {
+                perror("acceso a fichero de entrada");
+                result = -1;
+            } else {
+                result = add_input(files, count, total, full_path, st.st_size, blocksize);
+            }
+        }
+        // La lista conserva su propia copia; esta ruta temporal ya no hace falta.
+        // Los subdirectorios y otros tipos de entrada no se incorporan.
+        free(full_path);
+        if (result < 0) break;
+    }
+    // Cierro el listado tanto al finalizar como si se interrumpió por un error.
+    closedir(dir);
+    return result;
+}
+
+// ************* END OF INPUT COLLECTION
+// ********************************************************************
+
+// ********************************************************************
+// ************* TASK CONSTRUCTION
+
+// Prepared task data borrows strings from configuration and the input list.
+// Those owners must remain alive until transmission finishes.
+struct map_task {
+    const char *program;
+    const char *input_file;
+    const char *output_directory;
+    int block_size;
+    int block_index;
+    int argument_count;
+    char **arguments;
+};
+
+static const char *task_input(const input_entry *files, int task, int *block) {
+    size_t i = 0;
+    // Descuento los bloques de los ficheros anteriores hasta localizar la tarea.
+    while (task >= files[i].blocks) task -= files[i++].blocks;
+    // El resto es el bloque dentro del fichero: la numeración vuelve a cero.
+    *block = task;
+    return files[i].path;
+}
+
+// The scheduler supplies a valid global index from the collected input tasks.
+// Building a task neither advances scheduling counters nor changes the retry queue.
+static struct map_task build_task(const struct map_config *config,
+                                  const input_entry *files, int task_index) {
+    int block_index;
+    const char *input_path = task_input(files, task_index, &block_index);
+    struct map_task task = {
+        .program = config->program_path,
+        .input_file = input_path,
+        .output_directory = config->output_directory,
+        .block_size = config->block_size,
+        .block_index = block_index,
+        .argument_count = config->program_argument_count,
+        .arguments = config->program_arguments
+    };
+    return task;
+}
+
+// ************* END OF TASK CONSTRUCTION
+// ********************************************************************
+
+// ********************************************************************
+// ************* WORKER RESERVATION AND CONNECTION
 
 // Return an open manager socket after the request writes, or -1 on failure.
 // The caller must read the reply to learn whether the reservation was granted,
@@ -377,12 +275,6 @@ static int request_worker_reservation(const struct map_config *config) {
     // Transfer ownership to the caller only after both write checks succeed.
     return manager_socket;
 }
-
-// ************* END OF WORKER RESERVATION REQUEST
-// ********************************************************************
-
-// ********************************************************************
-// ************* WORKER ENDPOINT RECEPTION
 
 // Keep both fields in network byte order for create_socket_cln_by_addr.
 struct worker_endpoint {
@@ -431,12 +323,6 @@ static int receive_worker_endpoint(int manager_socket, struct worker_endpoint *e
     return 0;
 }
 
-// ************* END OF WORKER ENDPOINT RECEPTION
-// ********************************************************************
-
-// ********************************************************************
-// ************* RESERVED WORKER CONNECTION
-
 // Return an open worker socket owned by the caller, or -1 if unreachable.
 // This operation does not consume or assign a task.
 static int connect_reserved_worker(const struct worker_endpoint *endpoint,
@@ -454,31 +340,86 @@ static int connect_reserved_worker(const struct worker_endpoint *endpoint,
     return worker_socket;
 }
 
-// ************* END OF RESERVED WORKER CONNECTION
+// ************* END OF WORKER RESERVATION AND CONNECTION
 // ********************************************************************
 
 // ********************************************************************
-// ************* TASK CONSTRUCTION
+// ************* TASK TRANSMISSION
 
-// The scheduler supplies a valid global index from the collected input tasks.
-// Building a task neither advances scheduling counters nor changes the retry queue.
-static struct map_task build_task(const struct map_config *config,
-                                  const input_entry *files, int task_index) {
-    int block_index;
-    const char *input_path = task_input(files, task_index, &block_index);
-    struct map_task task = {
-        .program = config->program_path,
-        .input_file = input_path,
-        .output_directory = config->output_directory,
-        .block_size = config->block_size,
-        .block_index = block_index,
-        .argument_count = config->program_argument_count,
-        .arguments = config->program_arguments
-    };
-    return task;
+static int send_all(int socket, const void *data, size_t length) {
+    const char *bytes = data;
+    while (length > 0) {
+        ssize_t sent = send(socket, bytes, length, MSG_NOSIGNAL);
+        if (sent < 0 && errno == EINTR) continue;
+        if (sent <= 0) return -1;
+        bytes += sent;
+        length -= sent;
+    }
+    return 0;
 }
 
-// ************* END OF TASK CONSTRUCTION
+// The wire length includes the terminating NUL and is sent in network byte order.
+// Borrows the string and socket. Return -1 on either send failure; the caller
+// handles connection cleanup and task retries.
+static int send_task_string(int worker_socket, const char *value, const char *field_name) {
+    size_t string_length = strlen(value) + 1;
+    // TODO: Reject lengths exceeding INT_MAX before encoding the signed protocol
+    // field; length validation is deferred to a separate protocol-hardening increment.
+    int length_network_order = htonl((int) string_length);
+    if (send_all(worker_socket, &length_network_order, sizeof(int)) < 0) {
+        fprintf(stderr, "[MAP] Could not send %s length to socket %d: %s.\n",
+                field_name, worker_socket, strerror(errno));
+        return -1;
+    }
+    if (send_all(worker_socket, value, string_length) < 0) {
+        fprintf(stderr, "[MAP] Could not send %s contents to socket %d: %s.\n",
+                field_name, worker_socket, strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+// Send the supplied task fields for initial assignments, new tasks and retries.
+// The caller prepares the fields and owns task selection, socket cleanup and retries.
+static int send_task(int worker_socket, const struct map_task *task) {
+    // Preserve the field order expected by the worker's receive_task.
+    if (send_task_string(worker_socket, task->program, "program") < 0 ||
+        send_task_string(worker_socket, task->input_file, "input file") < 0 ||
+        send_task_string(worker_socket, task->output_directory, "output directory") < 0) {
+        return -1;
+    }
+
+    int block_size_in_network_order = htonl(task->block_size);
+    if (send_all(worker_socket, &block_size_in_network_order, sizeof(int)) < 0) {
+        perror("[MAP] Could not send task block size");
+        return -1;
+    }
+
+    // The worker needs the block index within this file, not the global task index.
+    int block_index_in_network_order = htonl(task->block_index);
+    if (send_all(worker_socket, &block_index_in_network_order, sizeof(int)) < 0) {
+        perror("[MAP] Could not send task block index");
+        return -1;
+    }
+
+    int argument_count_in_network_order = htonl(task->argument_count);
+    if (send_all(worker_socket, &argument_count_in_network_order, sizeof(int)) < 0) {
+        perror("[MAP] Could not send task argument count");
+        return -1;
+    }
+
+    for (int argument_index = 0; argument_index < task->argument_count; argument_index++) {
+        if (send_task_string(worker_socket, task->arguments[argument_index],
+                             "program argument") < 0) {
+            fprintf(stderr, "[MAP] Failed to send argument %d of %d for block %d.\n",
+                    argument_index + 1, task->argument_count, task->block_index);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+// ************* END OF TASK TRANSMISSION
 // ********************************************************************
 
 // ********************************************************************
@@ -592,6 +533,9 @@ static int wait_for_worker_responses(const struct worker_connection_and_task *wo
 
 // ************* END OF WORKER EXECUTION TRACKING
 // ********************************************************************
+
+// ********************************************************************
+// ************* MAIN EXECUTION FLOW
 
 int main(int argc, char *argv[]) {
     struct map_config config;
@@ -818,3 +762,46 @@ int main(int argc, char *argv[]) {
     if (resultado == 0) printf("[MAP] TODAS LAS TAREAS COMPLETADAS Y CONFIRMADAS.\n");
     return resultado;
 }
+
+// ************* END OF MAIN EXECUTION FLOW
+// ********************************************************************
+
+// ********************************************************************
+// ************* LEGACY ARRAY HELPERS
+
+// TODO: Check external callers of mayor and eliminarElemento before removing
+// these helpers, which main no longer uses; removal is outside this reordering.
+int mayor(int arr[], int tamano) {
+    int mayor = arr[0];
+    for (int i = 1; i < tamano; i++) {
+        if (arr[i] > mayor) {
+            mayor = arr[i];
+        }
+    }
+    return mayor;
+}
+
+void eliminarElemento(int arr[], int *size, int elem) {
+
+    int posicion;
+
+    // Buscar la posicion del elemento
+    for(posicion=0; posicion < *size && arr[posicion] != elem; posicion++);
+
+    // Si no se encontro el elemento salir con error
+    if(posicion == *size){
+        fprintf(stderr, "error en eliminarElemento(): elemento no existe en el array\n");
+        return;
+    }
+
+    // Mover los elementos posteriores una posición hacia adelante
+    for (int i = posicion; i < *size - 1; i++) {
+        arr[i] = arr[i + 1];
+    }
+
+    // Reducir el tamaño del array
+    (*size)--;
+}
+
+// ************* END OF LEGACY ARRAY HELPERS
+// ********************************************************************
