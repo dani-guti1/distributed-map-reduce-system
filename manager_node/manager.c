@@ -134,20 +134,24 @@ static int send_reserved_worker_addresses(int client_socket,
 // ************************ WAITING FOR THE RESERVATION OWNER
 static void wait_for_reservation_owner(int client_socket) {
     // The client keeps this connection open for the lifetime of its job.
-    // Preserve the existing one-read contract, including unexpected data/errors.
+    // Unexpected data is not a completion signal; only connection termination
+    // ends ownership. Read one byte at a time so receive_all only retries EINTR.
     printf("[MANAGER] Reservation held for client socket %d; waiting for job end.\n",
            client_socket);
-    // TODO: Retry EINTR and retain the reservation after unexpected client data;
-    // only EOF or a connection failure should release workers still owned by a client.
-    char client_message;
-    ssize_t received_bytes = recv(client_socket, &client_message, sizeof(client_message), 0);
-    if (received_bytes == 0) {
-        printf("[MANAGER] Client socket %d disconnected; releasing its reservation.\n",
-               client_socket);
-    } else if (received_bytes < 0) {
-        perror("[MANAGER] Reservation wait failed; releasing reserved workers");
-    } else {
-        fprintf(stderr, "[MANAGER] Unexpected data from client socket %d; ending reservation wait.\n",
+    while (1) {
+        char client_message;
+        ssize_t received_bytes = receive_all(client_socket, &client_message,
+                                            sizeof(client_message));
+        if (received_bytes == 0) {
+            printf("[MANAGER] Client socket %d disconnected; releasing its reservation.\n",
+                   client_socket);
+            return;
+        }
+        if (received_bytes < 0) {
+            perror("[MANAGER] Reservation wait failed; releasing reserved workers");
+            return;
+        }
+        fprintf(stderr, "[MANAGER] Unexpected data from client socket %d; retaining reservation and waiting for disconnect.\n",
                 client_socket);
     }
 }
