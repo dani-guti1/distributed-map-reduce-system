@@ -1,9 +1,17 @@
-/*
- * PUEDE INCLUIR EN ESTE FICHERO LAS DEFICIONES QUE NECESITAN COMPARTIR
- * EL MANAGER, LOS WORKERS Y EL MAP, SI ES QUE LAS HUBIERA.
- */
+// Shared protocol utilities for the manager, workers, and map client.
 
 #ifndef _COMMON_H
 #define _COMMON_H        1
+
+#include <stddef.h>
+#include <sys/types.h>
+
+// Read byte_count bytes from a blocking stream socket, retrying EINTR.
+// Return byte_count on completion, fewer bytes on EOF, or -1 on other errors
+// with errno preserved (EINVAL if byte_count exceeds SSIZE_MAX).
+// On error, buffer may contain a partial field; callers must not use that field.
+// The caller owns the socket and writable buffer; this function logs nothing.
+// A zero byte_count returns zero without accessing the socket or buffer.
+ssize_t receive_all(int socket_fd, void *buffer, size_t byte_count);
 
 #endif // _COMMON_H

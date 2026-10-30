@@ -34,9 +34,7 @@ struct task_request {
 // Return 0 after receiving the field, or -1 if the connection cannot supply it.
 // The caller retains ownership of the socket.
 static int receive_task_integer(int client_socket, int *value, const char *field_name) {
-    // TODO: Handle interrupted/short reads explicitly; MSG_WAITALL can return early.
-    // Retain the existing single-recv behavior until transport fixes are approved.
-    ssize_t received_bytes = recv(client_socket, value, sizeof(*value), MSG_WAITALL);
+    ssize_t received_bytes = receive_all(client_socket, value, sizeof(*value));
     if (received_bytes != sizeof(*value)) {
         if (received_bytes < 0) {
             fprintf(stderr, "[WORKER] Could not receive %s: %s.\n",
@@ -63,8 +61,7 @@ static int receive_task_string(int client_socket, char **value, const char *fiel
     // TODO: Validate length limits, allocation success and the terminating NUL before
     // using untrusted strings; input hardening is outside this structural increment.
     *value = malloc(string_length);
-    // TODO: Handle interrupted/short string reads along with the integer transport fix.
-    ssize_t received_bytes = recv(client_socket, *value, string_length, MSG_WAITALL);
+    ssize_t received_bytes = receive_all(client_socket, *value, string_length);
     if (received_bytes != string_length) {
         if (received_bytes < 0) {
             fprintf(stderr, "[WORKER] Could not receive %s contents: %s.\n",
@@ -380,10 +377,14 @@ static int register_with_manager(const char *manager_host, const char *manager_p
         return -1;
     }
 
-    // TODO: Distinguish EOF/short reads from recv errors and handle interruption;
-    // perror can report stale errno here. Receive error handling is deferred.
-    if (recv(manager_socket, &registration_reply, sizeof(char), MSG_WAITALL) != sizeof(char)) {
-        perror("[WORKER] Could not receive manager registration reply");
+    ssize_t received_bytes = receive_all(manager_socket, &registration_reply,
+                                        sizeof(registration_reply));
+    if (received_bytes != sizeof(registration_reply)) {
+        if (received_bytes < 0) {
+            perror("[WORKER] Could not receive manager registration reply");
+        } else {
+            fprintf(stderr, "[WORKER] Manager disconnected before confirming registration.\n");
+        }
         close(manager_socket);
         return -1;
     }

@@ -324,10 +324,8 @@ struct worker_endpoint {
 // Borrow the manager socket. Return 0 for one complete endpoint, or -1 for
 // denial/receive failure. The caller must not use a partially received endpoint.
 static int receive_worker_endpoint(int manager_socket, struct worker_endpoint *endpoint) {
-    // TODO: Handle interrupted/short reads explicitly; MSG_WAITALL can return
-    // early. This extraction preserves the existing single-recv checks.
-    ssize_t received_bytes = recv(manager_socket, &endpoint->address_in_network_order,
-                                  sizeof(endpoint->address_in_network_order), MSG_WAITALL);
+    ssize_t received_bytes = receive_all(manager_socket, &endpoint->address_in_network_order,
+                                        sizeof(endpoint->address_in_network_order));
     if (received_bytes != sizeof(endpoint->address_in_network_order)) {
         if (received_bytes < 0) {
             perror("[MAP] Could not receive worker IP address");
@@ -344,8 +342,8 @@ static int receive_worker_endpoint(int manager_socket, struct worker_endpoint *e
         return -1;
     }
 
-    received_bytes = recv(manager_socket, &endpoint->port_in_network_order,
-                          sizeof(endpoint->port_in_network_order), MSG_WAITALL);
+    received_bytes = receive_all(manager_socket, &endpoint->port_in_network_order,
+                                 sizeof(endpoint->port_in_network_order));
     if (received_bytes != sizeof(endpoint->port_in_network_order)) {
         if (received_bytes < 0) {
             perror("[MAP] Could not receive worker port");
@@ -734,10 +732,7 @@ int main(int argc, char *argv[]) {
                 continue;
             }
             char response;
-            ssize_t received_bytes = recv(socket, &response, sizeof(response), MSG_WAITALL);
-            if (received_bytes < 0 && errno == EINTR) {
-                continue;
-            }
+            ssize_t received_bytes = receive_all(socket, &response, sizeof(response));
 
             // ********************************************************************
             // ************* WORKER FAILURE AND TASK RECOVERY

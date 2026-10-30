@@ -39,10 +39,8 @@ static void handle_worker_registration(int worker_socket,
     // The connection supplies the IP, but the worker announces its task server
     // port separately. The registry requires both values in network byte order.
     unsigned short worker_port_in_network_order;
-    // TODO: Handle interrupted/partial TCP reads consistently across all request fields;
-    // MSG_WAITALL can still return early on signals, errors, or peer closure.
-    ssize_t received_bytes = recv(worker_socket, &worker_port_in_network_order,
-                                 sizeof(worker_port_in_network_order), MSG_WAITALL);
+    ssize_t received_bytes = receive_all(worker_socket, &worker_port_in_network_order,
+                                        sizeof(worker_port_in_network_order));
     if (received_bytes != sizeof(worker_port_in_network_order)) {
         if (received_bytes < 0) {
             perror("[MANAGER] Failed to receive worker task port");
@@ -183,8 +181,8 @@ static void handle_worker_reservation(int client_socket, srv_addr_arr *worker_re
     int requested_worker_count;
     // The existing client sends this count in host byte order. Keep compatibility;
     // converting it requires a coordinated protocol change in map.c.
-    ssize_t received_bytes = recv(client_socket, &requested_worker_count,
-                                 sizeof(requested_worker_count), MSG_WAITALL);
+    ssize_t received_bytes = receive_all(client_socket, &requested_worker_count,
+                                        sizeof(requested_worker_count));
     if (received_bytes != sizeof(requested_worker_count)) {
         fprintf(stderr, "[MANAGER] Incomplete reservation request on client socket %d (received %zd bytes).\n",
                 client_socket, received_bytes);
@@ -231,8 +229,8 @@ static void handle_worker_reservation(int client_socket, srv_addr_arr *worker_re
 static void *handle_client_connection(void *argument) {
     connection_context *connection = argument;
     char request_type;
-    ssize_t received_bytes = recv(connection->client_socket, &request_type,
-                                 sizeof(request_type), MSG_WAITALL);
+    ssize_t received_bytes = receive_all(connection->client_socket, &request_type,
+                                        sizeof(request_type));
     if (received_bytes != sizeof(request_type)) {
         if (received_bytes != 0) {
             perror("[MANAGER] Failed to receive request identifier");
