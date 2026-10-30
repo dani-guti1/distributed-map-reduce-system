@@ -72,8 +72,6 @@ static void handle_worker_registration(int worker_socket,
 
     // Registration precedes confirmation. If sending fails, the entry remains:
     // the supplied registry API has no operation to remove a registered worker.
-    // TODO: Undo registration if confirmation fails once the protected registry API
-    // supports removal; currently the manager can retain a stale worker entry.
     const char registration_confirmation = 'K';
     if (send_all(worker_socket, &registration_confirmation,
                  sizeof(registration_confirmation)) < 0) {
@@ -110,9 +108,8 @@ static int send_reserved_worker_addresses(int client_socket,
                 perror("[MANAGER] Failed to send unavailable worker address");
                 return -1;
             }
-            // TODO: Stop reporting addresses after a lookup failure and release the reservation;
-            // the client treats INADDR_NONE as rejection and will close the connection.
-            continue;
+            // INADDR_NONE ends the reply; the caller releases the entire reservation.
+            return -1;
         }
 
         if (send_all(client_socket, &worker_ip_in_network_order,
@@ -212,13 +209,12 @@ static void handle_worker_reservation(int client_socket, srv_addr_arr *worker_re
     printf("[MANAGER] Reserved %d workers for client socket %d.\n",
            requested_worker_count, client_socket);
 
-    // TODO: Release the allocated workers even if address transmission fails;
-    // the early return below currently leaves them reserved indefinitely.
+    // Hold the reservation only after sending every endpoint successfully.
+    // Lookup or send failure still requires releasing all reserved workers.
     if (send_reserved_worker_addresses(client_socket, worker_registry,
-                                       requested_worker_count, reserved_worker_ids) < 0) {
-        return;
+                                       requested_worker_count, reserved_worker_ids) == 0) {
+        wait_for_reservation_owner(client_socket);
     }
-    wait_for_reservation_owner(client_socket);
     release_reserved_workers(client_socket, worker_registry,
                              requested_worker_count, reserved_worker_ids);
 }
