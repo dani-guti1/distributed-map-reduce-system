@@ -297,15 +297,13 @@ static int request_worker_reservation(const struct map_config *config) {
            config->worker_count, config->manager_host, config->manager_port);
 
     // The manager expects 'M' followed by a native-order int, unlike task fields.
-    // TODO: Ensure complete writes and handle EINTR/SIGPIPE, using the existing
-    // send_all helper where appropriate; transport fixes need a separate increment.
     char reservation_identifier = 'M';
-    if (write(manager_socket, &reservation_identifier, sizeof(char)) < 0) {
+    if (send_all(manager_socket, &reservation_identifier, sizeof(reservation_identifier)) < 0) {
         perror("[MAP] Could not send worker reservation identifier");
         close(manager_socket);
         return -1;
     }
-    if (write(manager_socket, &config->worker_count, sizeof(int)) < 0) {
+    if (send_all(manager_socket, &config->worker_count, sizeof(config->worker_count)) < 0) {
         perror("[MAP] Could not send requested worker count");
         close(manager_socket);
         return -1;
@@ -382,23 +380,6 @@ static int connect_reserved_worker(const struct worker_endpoint *endpoint,
 
 // ********************************************************************
 // ************* TASK TRANSMISSION
-
-// Complete partial writes and let the caller handle failures without SIGPIPE.
-static int send_all(int socket, const void *data, size_t remaining_bytes) {
-    const char *next_bytes = data;
-    while (remaining_bytes > 0) {
-        ssize_t sent_bytes = send(socket, next_bytes, remaining_bytes, MSG_NOSIGNAL);
-        if (sent_bytes < 0 && errno == EINTR) {
-            continue;
-        }
-        if (sent_bytes <= 0) {
-            return -1;
-        }
-        next_bytes += sent_bytes;
-        remaining_bytes -= sent_bytes;
-    }
-    return 0;
-}
 
 // The wire length includes the terminating NUL and is sent in network byte order.
 // Borrows the string and socket. Return -1 on either send failure; the caller

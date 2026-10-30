@@ -275,11 +275,8 @@ void connection_handler(int client_socket, int *requests_until_failure,
         }
 
         // Preserve the existing one-byte acknowledgment after the execution step.
-        // TODO: Handle interrupted writes and SIGPIPE on client disconnect; transport
-        // hardening is deferred alongside execution-result validation.
         char acknowledgment = 'K';
-        if (write(client_socket, &acknowledgment, sizeof(acknowledgment)) !=
-            sizeof(acknowledgment)) {
+        if (send_all(client_socket, &acknowledgment, sizeof(acknowledgment)) < 0) {
             perror("[WORKER] Could not send task acknowledgment");
         } else {
             printf("[WORKER] Task acknowledgment sent: input=%s; block=%d.\n",
@@ -364,14 +361,13 @@ static int register_with_manager(const char *manager_host, const char *manager_p
     }
 
     // The registration protocol sends 'W', then the task port in network byte order.
-    // TODO: Check complete writes and handle EINTR/SIGPIPE; transport fixes are
-    // deferred so this structural increment does not change registration behavior.
-    if (write(manager_socket, &worker_identifier, sizeof(char)) < 0) {
+    if (send_all(manager_socket, &worker_identifier, sizeof(worker_identifier)) < 0) {
         perror("[WORKER] Could not send worker registration identifier");
         close(manager_socket);
         return -1;
     }
-    if (write(manager_socket, &worker_port_network_order, sizeof(unsigned short)) < 0) {
+    if (send_all(manager_socket, &worker_port_network_order,
+                 sizeof(worker_port_network_order)) < 0) {
         perror("[WORKER] Could not send worker task port");
         close(manager_socket);
         return -1;

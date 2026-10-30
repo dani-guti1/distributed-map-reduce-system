@@ -3,6 +3,29 @@
 #include <limits.h>
 #include <sys/socket.h>
 
+// ************************ SENDING A COMPLETE PROTOCOL FIELD
+int send_all(int socket_fd, const void *buffer, size_t byte_count) {
+    const char *next_bytes = buffer;
+    size_t remaining_bytes = byte_count;
+    while (remaining_bytes > 0) {
+        ssize_t sent_bytes = send(socket_fd, next_bytes, remaining_bytes, MSG_NOSIGNAL);
+        if (sent_bytes < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (sent_bytes == 0) {
+            errno = EIO;
+            return -1;
+        }
+        next_bytes += sent_bytes;
+        remaining_bytes -= (size_t) sent_bytes;
+    }
+    return 0;
+}
+// ******************************************************************************************
+
 // ************************ RECEIVING A COMPLETE PROTOCOL FIELD
 ssize_t receive_all(int socket_fd, void *buffer, size_t byte_count) {
     if (byte_count > SSIZE_MAX) {

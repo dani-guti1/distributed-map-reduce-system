@@ -51,7 +51,13 @@ static void handle_worker_registration(int worker_socket,
         }
         return;
     }
-    // TODO: Reject task port zero before registration; it is not a connectable worker endpoint.
+
+    if (worker_port_in_network_order == 0) {
+        fprintf(stderr, "[MANAGER] Registration rejected for worker at %s: task port must not be zero.\n",
+                worker_ip);
+        return;
+    }
+
     printf("[MANAGER] Task endpoint received: %s:%u; adding worker to registry.\n",
            worker_ip, (unsigned int) ntohs(worker_port_in_network_order));
 
@@ -66,13 +72,11 @@ static void handle_worker_registration(int worker_socket,
 
     // Registration precedes confirmation. If sending fails, the entry remains:
     // the supplied registry API has no operation to remove a registered worker.
-    // TODO: Protect protocol writes from SIGPIPE and retry EINTR/partial sends;
-    // a disconnected peer must not terminate the whole manager. Share this with map.c.
     // TODO: Undo registration if confirmation fails once the protected registry API
     // supports removal; currently the manager can retain a stale worker entry.
     const char registration_confirmation = 'K';
-    if (write(worker_socket, &registration_confirmation,
-              sizeof(registration_confirmation)) != sizeof(registration_confirmation)) {
+    if (send_all(worker_socket, &registration_confirmation,
+                 sizeof(registration_confirmation)) < 0) {
         perror("[MANAGER] Failed to send worker registration confirmation");
         return;
     }
@@ -101,8 +105,8 @@ static int send_reserved_worker_addresses(int client_socket,
                              &worker_port_in_network_order) < 0) {
             fprintf(stderr, "[MANAGER] Cannot read address for worker %d (client socket %d).\n",
                     worker_id, client_socket);
-            if (write(client_socket, &unavailable_address,
-                      sizeof(unavailable_address)) != sizeof(unavailable_address)) {
+            if (send_all(client_socket, &unavailable_address,
+                         sizeof(unavailable_address)) < 0) {
                 perror("[MANAGER] Failed to send unavailable worker address");
                 return -1;
             }
@@ -111,13 +115,13 @@ static int send_reserved_worker_addresses(int client_socket,
             continue;
         }
 
-        if (write(client_socket, &worker_ip_in_network_order,
-                  sizeof(worker_ip_in_network_order)) != sizeof(worker_ip_in_network_order)) {
+        if (send_all(client_socket, &worker_ip_in_network_order,
+                     sizeof(worker_ip_in_network_order)) < 0) {
             perror("[MANAGER] Failed to send reserved worker IP");
             return -1;
         }
-        if (write(client_socket, &worker_port_in_network_order,
-                  sizeof(worker_port_in_network_order)) != sizeof(worker_port_in_network_order)) {
+        if (send_all(client_socket, &worker_port_in_network_order,
+                     sizeof(worker_port_in_network_order)) < 0) {
             perror("[MANAGER] Failed to send reserved worker port");
             return -1;
         }
@@ -199,8 +203,8 @@ static void handle_worker_reservation(int client_socket, srv_addr_arr *worker_re
         printf("[MANAGER] Reservation denied for client socket %d: cannot reserve %d workers.\n",
                client_socket, requested_worker_count);
         const unsigned int unavailable_address = INADDR_NONE;
-        if (write(client_socket, &unavailable_address,
-                  sizeof(unavailable_address)) != sizeof(unavailable_address)) {
+        if (send_all(client_socket, &unavailable_address,
+                     sizeof(unavailable_address)) < 0) {
             perror("[MANAGER] Failed to send reservation denial");
         }
         return;
