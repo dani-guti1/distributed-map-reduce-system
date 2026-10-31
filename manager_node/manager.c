@@ -191,13 +191,28 @@ static void handle_worker_reservation(int client_socket, srv_addr_arr *worker_re
                 client_socket, received_bytes);
         return;
     }
-    int requested_worker_count = (int) ntohl(worker_count_in_network_order);
+    // Allow ample capacity while bounding the per-request VLA to 1024 * sizeof(int)
+    // bytes (4 KiB on the current platform). This is a local resource policy, not
+    // a TCP limit or a guarantee that workers are available.
+    const uint32_t maximum_worker_count = 1024;
+    uint32_t decoded_worker_count = ntohl(worker_count_in_network_order);
+    // Validate before narrowing to int: negative wire values decode above the limit.
+    if (decoded_worker_count == 0 || decoded_worker_count > maximum_worker_count) {
+        fprintf(stderr, "[MANAGER] Reservation rejected for client socket %d: worker count %u is outside 1..%u.\n",
+                client_socket, (unsigned int) decoded_worker_count,
+                (unsigned int) maximum_worker_count);
+        const unsigned int unavailable_address = INADDR_NONE;
+        if (send_all(client_socket, &unavailable_address, sizeof(unavailable_address)) < 0) {
+            perror("[MANAGER] Failed to send invalid worker count rejection");
+        }
+        return;
+    }
+    int requested_worker_count = (int) decoded_worker_count;
     printf("[MANAGER] Client socket %d requested %d workers.\n",
            client_socket, requested_worker_count);
 
-    // TODO: Validate the untrusted count and bound storage before allocation;
-    // zero/negative values or a huge VLA can cause undefined behavior or stack exhaustion.
-    // Use checked allocation and release its storage on every exit path.
+    // TODO: Replace this bounded VLA with checked heap allocation and free it on
+    // every exit path if dynamic storage is approved in a separate increment.
     int reserved_worker_ids[requested_worker_count];
     if (srv_addr_arr_alloc(worker_registry, requested_worker_count, reserved_worker_ids) < 0) {
         printf("[MANAGER] Reservation denied for client socket %d: cannot reserve %d workers.\n",
