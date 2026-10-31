@@ -1,6 +1,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <unistd.h>
 #include <stdlib.h>
 #include <pthread.h>
@@ -181,18 +182,16 @@ static void release_reserved_workers(int client_socket,
 // The caller has consumed M (Master) and owns the connection. Unlike registration,
 // a successful reservation remains associated with this connection until job end.
 static void handle_worker_reservation(int client_socket, srv_addr_arr *worker_registry) {
-    // TODO: Migrate this count to network byte order together with map.c;
-    // the current host-order protocol is not portable across different byte orders.
-    int requested_worker_count;
-    // The existing client sends this count in host byte order. Keep compatibility;
-    // converting it requires a coordinated protocol change in map.c.
-    ssize_t received_bytes = receive_all(client_socket, &requested_worker_count,
-                                        sizeof(requested_worker_count));
-    if (received_bytes != sizeof(requested_worker_count)) {
+    // The reservation count is a 32-bit field in network byte order.
+    uint32_t worker_count_in_network_order;
+    ssize_t received_bytes = receive_all(client_socket, &worker_count_in_network_order,
+                                        sizeof(worker_count_in_network_order));
+    if (received_bytes != sizeof(worker_count_in_network_order)) {
         fprintf(stderr, "[MANAGER] Incomplete reservation request on client socket %d (received %zd bytes).\n",
                 client_socket, received_bytes);
         return;
     }
+    int requested_worker_count = (int) ntohl(worker_count_in_network_order);
     printf("[MANAGER] Client socket %d requested %d workers.\n",
            client_socket, requested_worker_count);
 

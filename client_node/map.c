@@ -4,6 +4,7 @@
 #include <limits.h>
 #include <netdb.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -296,14 +297,16 @@ static int request_worker_reservation(const struct map_config *config) {
     printf("[MAP] Requesting %d workers from manager %s:%s.\n",
            config->worker_count, config->manager_host, config->manager_port);
 
-    // The manager expects 'M' followed by a native-order int, unlike task fields.
+    // The manager expects 'M' followed by a 32-bit count in network byte order.
     char reservation_identifier = 'M';
     if (send_all(manager_socket, &reservation_identifier, sizeof(reservation_identifier)) < 0) {
         perror("[MAP] Could not send worker reservation identifier");
         close(manager_socket);
         return -1;
     }
-    if (send_all(manager_socket, &config->worker_count, sizeof(config->worker_count)) < 0) {
+    uint32_t worker_count_in_network_order = htonl((uint32_t) config->worker_count);
+    if (send_all(manager_socket, &worker_count_in_network_order,
+                 sizeof(worker_count_in_network_order)) < 0) {
         perror("[MAP] Could not send requested worker count");
         close(manager_socket);
         return -1;
