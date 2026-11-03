@@ -395,16 +395,21 @@ int main(int argument_count, char *arguments[]) {
         return 1;
     }
 
+    unsigned short requested_port;
+    if (parse_port(arguments[1], &requested_port) < 0) {
+        fprintf(stderr, "[MANAGER] Port must be decimal digits in the range 0..65535.\n");
+        return 1;
+    }
+
     // The supplied registry has no destructor. It lives until process exit,
     // including while detached threads are handling active reservations.
-    // TODO: Check registry creation for NULL before starting to accept clients.
     // TODO: Add registry destruction after coordinating service-thread shutdown
     // when the protected registry API supports it; it currently has no destructor.
     srv_addr_arr *worker_registry = srv_addr_arr_create();
-    // Preserve the existing atoi-based port interpretation in this refactor.
-    // TODO: Replace atoi with checked parsing and validate the range 0..65535;
-    // invalid text, negative values, and overflow must not silently select another port.
-    unsigned short requested_port = atoi(arguments[1]);
+    if (worker_registry == NULL) {
+        fprintf(stderr, "[MANAGER] Failed to create worker registry.\n");
+        return 1;
+    }
     int listening_socket = create_socket_srv(requested_port, NULL);
     if (listening_socket < 0) {
         fprintf(stderr, "[MANAGER] Failed to initialize listening socket for requested port %u.\n",

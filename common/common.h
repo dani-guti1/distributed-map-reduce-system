@@ -22,4 +22,10 @@ ssize_t receive_all(int socket_fd, void *buffer, size_t byte_count);
 // A zero byte_count succeeds without accessing the socket or buffer.
 int send_all(int socket_fd, const void *buffer, size_t byte_count);
 
+// Parse a nonempty ASCII decimal port in 0..65535; signs/whitespace are invalid.
+// Return 0 on success or -1 on invalid input; no logging or errno contract.
+// Leading zeros are allowed. Optional port receives host byte order only on success;
+// pass NULL to validate only. A NULL text is invalid. Caller owns both arguments.
+int parse_port(const char *text, unsigned short *port);
+
 #endif // _COMMON_H

@@ -100,6 +100,10 @@ static int parse_map_arguments(int argc, char *argv[], struct map_config *config
         return -1;
     }
 
+    if (parse_port(argv[2], NULL) < 0) {
+        fprintf(stderr, "[MAP] Manager port must be decimal digits in the range 0..65535.\n");
+        return -1;
+    }
     config->manager_host = argv[1];
     config->manager_port = argv[2];
     // TODO: Replace atoi with checked conversion to reject trailing text and

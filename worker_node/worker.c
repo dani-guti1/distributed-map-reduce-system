@@ -407,6 +407,11 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
+    if (parse_port(argv[2], NULL) < 0) {
+        fprintf(stderr, "[WORKER] Manager port must be decimal digits in the range 0..65535.\n");
+        return 1;
+    }
+
     // Keep the countdown in main so it survives successive client connections.
     int requests_until_failure;
     if (configure_failure_simulation(argc == 4 ? argv[3] : NULL,
