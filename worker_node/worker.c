@@ -125,18 +125,34 @@ static int receive_task(int client_socket, struct task_request *task) {
 static void run_task_program(const struct task_request *task, const char *output_path,
                              int block_pipe[2]) {
     close(block_pipe[1]);
-    // TODO: Check dup2 and open failures before execvp; otherwise the program can
-    // inherit incorrect streams. Error handling is deferred from this refactor.
-    dup2(block_pipe[0], STDIN_FILENO);
-    close(block_pipe[0]);
+    // Execute only after both task streams are ready. _exit avoids flushing
+    // stdio buffers inherited from the parent when child preparation fails.
+    if (dup2(block_pipe[0], STDIN_FILENO) < 0) {
+        fprintf(stderr, "[WORKER] Could not redirect task input: %s.\n", strerror(errno));
+        close(block_pipe[0]);
+        _exit(EXIT_FAILURE);
+    }
+    if (block_pipe[0] != STDIN_FILENO) {
+        close(block_pipe[0]);
+    }
 
     int output_descriptor = open(output_path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (output_descriptor < 0) {
         fprintf(stderr, "[WORKER] Could not open task output %s: %s.\n",
                 output_path, strerror(errno));
+        close(STDIN_FILENO);
+        _exit(EXIT_FAILURE);
     }
-    dup2(output_descriptor, STDOUT_FILENO);
-    close(output_descriptor);
+    if (dup2(output_descriptor, STDOUT_FILENO) < 0) {
+        fprintf(stderr, "[WORKER] Could not redirect task output to %s: %s.\n",
+                output_path, strerror(errno));
+        close(output_descriptor);
+        close(STDIN_FILENO);
+        _exit(EXIT_FAILURE);
+    }
+    if (output_descriptor != STDOUT_FILENO) {
+        close(output_descriptor);
+    }
 
     // TODO: Close inherited listening/client sockets in the child so execvp does
     // not prolong their lifetime; descriptor ownership needs a separate cleanup.
