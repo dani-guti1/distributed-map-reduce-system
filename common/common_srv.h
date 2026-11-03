@@ -5,6 +5,15 @@
 #ifndef _COMMON_SRV_H
 #define _COMMON_SRV_H        1
 
+#include <sys/socket.h>
+
+// Accept a connection, retrying EINTR and restoring the address buffer capacity.
+// Use valid address/length pointers as for accept, or NULL/NULL to omit the peer.
+// Return an owned connected descriptor, or -1 with accept's errno on other errors.
+// The caller owns the listener and address storage; this function logs nothing.
+int accept_connection(int listening_socket, struct sockaddr *client_address,
+                      socklen_t *client_address_size);
+
 // Inicializa el socket, le asigna un puerto y lo prepara para aceptar conexiones.
 // Tiene dos modos de operación:
 //    - Si se quiere que el SO asigne el puerto, se debe especificar

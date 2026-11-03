@@ -365,12 +365,16 @@ static int serve_client_connections(int listening_socket, srv_addr_arr *worker_r
         struct sockaddr_in client_address;
         // accept() writes the address length, so reset it for every connection.
         socklen_t client_address_size = sizeof(client_address);
-        int client_socket = accept(listening_socket, (struct sockaddr *) &client_address,
-                                   &client_address_size);
+        int client_socket = accept_connection(listening_socket,
+                                              (struct sockaddr *) &client_address,
+                                              &client_address_size);
         if (client_socket < 0) {
-            // TODO: Retry accept after EINTR instead of stopping the manager;
-            // destroy thread_attributes before leaving the service loop on a fatal error.
             perror("[MANAGER] Failed to accept client connection");
+            int destroy_error = pthread_attr_destroy(&thread_attributes);
+            if (destroy_error != 0) {
+                fprintf(stderr, "[MANAGER] Failed to destroy thread attributes after accept failure: %s.\n",
+                        strerror(destroy_error));
+            }
             return 1;
         }
         printf("[MANAGER] Client connected from %s:%u.\n",

@@ -417,7 +417,7 @@ int main(int argc, char *argv[]) {
     int failure_request_number = requests_until_failure;
 
     int listening_socket, client_socket;
-    unsigned int client_address_size;
+    socklen_t client_address_size;
     struct sockaddr_in client_address;
     unsigned short worker_port_in_network_order;
 
@@ -441,10 +441,9 @@ int main(int argc, char *argv[]) {
     while (1) {
         client_address_size = sizeof(client_address);
         simulate_failure_before_accept(requests_until_failure);
-        // TODO: Retry accept on EINTR rather than stopping the worker; signal
-        // handling is deferred to an error-handling increment.
-        if ((client_socket = accept(listening_socket, (struct sockaddr *) &client_address,
-                                    &client_address_size)) < 0) {
+        if ((client_socket = accept_connection(listening_socket,
+                                                (struct sockaddr *) &client_address,
+                                                &client_address_size)) < 0) {
             perror("[WORKER] Could not accept client connection");
             close(listening_socket);
             return 1;

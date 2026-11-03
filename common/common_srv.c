@@ -6,6 +6,23 @@
 #include <stdio.h>
 #include <unistd.h>
 #include "common_srv.h"
+#include <errno.h>
+
+// ************************ ACCEPTING A CONNECTION WITH INTERRUPTION RETRIES
+int accept_connection(int listening_socket, struct sockaddr *client_address,
+                      socklen_t *client_address_size) {
+    socklen_t address_capacity = client_address_size != NULL ? *client_address_size : 0;
+    int client_socket;
+    do {
+        // accept may modify the length even when an attempt does not succeed.
+        if (client_address_size != NULL) {
+            *client_address_size = address_capacity;
+        }
+        client_socket = accept(listening_socket, client_address, client_address_size);
+    } while (client_socket < 0 && errno == EINTR);
+    return client_socket;
+}
+// ******************************************************************************************
 
 // Inicializa el socket, le asigna un puerto y lo prepara para aceptar conexiones.
 // Tiene dos modos de operación:
