@@ -5,6 +5,7 @@
 #include <unistd.h>
 #include <stdlib.h>
 #include <pthread.h>
+#include <string.h>
 #include "common_srv.h"
 #include "manager.h"
 #include "common.h"
@@ -211,8 +212,6 @@ static void handle_worker_reservation(int client_socket, srv_addr_arr *worker_re
     printf("[MANAGER] Client socket %d requested %d workers.\n",
            client_socket, requested_worker_count);
 
-    // TODO: Replace this bounded VLA with checked heap allocation and free it on
-    // every exit path if dynamic storage is approved in a separate increment.
     int reserved_worker_ids[requested_worker_count];
     if (srv_addr_arr_alloc(worker_registry, requested_worker_count, reserved_worker_ids) < 0) {
         printf("[MANAGER] Reservation denied for client socket %d: cannot reserve %d workers.\n",
@@ -257,10 +256,7 @@ static void *handle_client_connection(void *argument) {
                    connection->client_socket);
         }
         close(connection->client_socket);
-        // TODO: Free connection before this early return to avoid a context leak
-        // whenever a client disconnects or reading the request identifier fails.
-        // Existing limitation: this early return does not release the context.
-        // Resource-error corrections are deferred from this structural refactor.
+        free(connection);
         return NULL;
     }
     printf("[MANAGER] Request identifier received: %c.\n", request_type);
@@ -302,30 +298,57 @@ static void start_connection_thread(int client_socket,
                                     const pthread_attr_t *thread_attributes) {
     // Copy the address: accept() reuses its local storage on the next iteration.
     // On successful thread creation, ownership of the context and socket passes
-    // to the handler. Allocation/thread failures remain a separate pending fix.
-    // TODO: Check malloc before dereferencing connection; close client_socket on failure.
+    // to the handler. Until then, this function owns both resources.
     connection_context *connection = malloc(sizeof(*connection));
+    if (connection == NULL) {
+        perror("[MANAGER] Failed to allocate connection context");
+        close(client_socket);
+        return;
+    }
     connection->client_socket = client_socket;
     connection->client_address = *client_address;
     connection->worker_registry = worker_registry;
 
     pthread_t connection_thread;
-    // TODO: Check pthread_create's returned error code; on failure, close the socket
-    // and free the context because no service thread takes ownership of either.
-    pthread_create(&connection_thread, thread_attributes, handle_client_connection,
-                   connection);
+    int thread_error = pthread_create(&connection_thread, thread_attributes,
+                                      handle_client_connection, connection);
+    if (thread_error != 0) {
+        // pthread_create returns its error code directly, without setting errno.
+        fprintf(stderr, "[MANAGER] Failed to create connection thread for client socket %d: %s.\n",
+                client_socket, strerror(thread_error));
+        close(client_socket);
+        free(connection);
+        return;
+    }
 }
 // ******************************************************************************************
 
 
 // ************************ CONFIGURING DETACHED THREADS
-static void initialize_thread_attributes(pthread_attr_t *thread_attributes) {
+// Return 0 with initialized detached attributes owned by the caller, or -1.
+// Failed initialization must not be followed by configuration or destruction.
+static int initialize_thread_attributes(pthread_attr_t *thread_attributes) {
     // Detached threads release their runtime resources when they exit, so the
     // accept loop does not need to join long-lived reservation threads.
-    // TODO: Check attribute initialization/configuration return codes and propagate failure;
-    // destroy initialized attributes if configuration fails instead of using invalid state.
-    pthread_attr_init(thread_attributes);
-    pthread_attr_setdetachstate(thread_attributes, PTHREAD_CREATE_DETACHED);
+    int attribute_error = pthread_attr_init(thread_attributes);
+    if (attribute_error != 0) {
+        fprintf(stderr, "[MANAGER] Failed to initialize thread attributes: %s.\n",
+                strerror(attribute_error));
+        return -1;
+    }
+
+    attribute_error = pthread_attr_setdetachstate(thread_attributes, PTHREAD_CREATE_DETACHED);
+    if (attribute_error != 0) {
+        fprintf(stderr, "[MANAGER] Failed to configure detached threads: %s.\n",
+                strerror(attribute_error));
+        int destroy_error = pthread_attr_destroy(thread_attributes);
+        if (destroy_error != 0) {
+            fprintf(stderr, "[MANAGER] Failed to destroy thread attributes after configuration failure: %s.\n",
+                    strerror(destroy_error));
+        }
+        return -1;
+    }
+    return 0;
 }
 // ******************************************************************************************
 
@@ -334,7 +357,9 @@ static void initialize_thread_attributes(pthread_attr_t *thread_attributes) {
 // ************* ACCEPTING CLIENT CONNECTIONS
 static int serve_client_connections(int listening_socket, srv_addr_arr *worker_registry) {
     pthread_attr_t thread_attributes;
-    initialize_thread_attributes(&thread_attributes);
+    if (initialize_thread_attributes(&thread_attributes) < 0) {
+        return 1;
+    }
 
     while (1) {
         struct sockaddr_in client_address;
