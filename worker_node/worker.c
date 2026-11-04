@@ -87,6 +87,26 @@ static int receive_task_string(int client_socket, char **value, const char *fiel
     return 0;
 }
 
+// Validate numeric task fields before allocating arguments or executing a block.
+static int validate_task_values(const struct task_request *task) {
+    if (task->block_size <= 0) {
+        fprintf(stderr, "[WORKER] Invalid block size %d; expected a positive value.\n",
+                task->block_size);
+        return -1;
+    }
+    if (task->block_index < 0) {
+        fprintf(stderr, "[WORKER] Invalid block index %d; expected a nonnegative value.\n",
+                task->block_index);
+        return -1;
+    }
+    if (task->argument_count < 0) {
+        fprintf(stderr, "[WORKER] Invalid argument count %d; expected a nonnegative value.\n",
+                task->argument_count);
+        return -1;
+    }
+    return 0;
+}
+
 // Receive one task in the client's wire order; return 0 only when all fields arrive.
 // The handler owns the task's memory and closes the connection on failure.
 static int receive_task(int client_socket, struct task_request *task) {
@@ -102,11 +122,18 @@ static int receive_task(int client_socket, struct task_request *task) {
         return -1;
     }
 
-    // TODO: Validate block values and argument count, including allocation overflow
-    // and failure; malformed requests remain outside this structural increment.
+    if (validate_task_values(task) < 0) {
+        return -1;
+    }
+
     // execvp requires the program at index 0 and a NULL after the last argument.
     // The two extra slots hold the program name and the final NULL pointer.
     task->arguments = malloc((task->argument_count + 2) * sizeof(char *));
+    if (task->arguments == NULL) {
+        fprintf(stderr, "[WORKER] Could not allocate argument array for %d arguments: %s.\n",
+                task->argument_count, strerror(errno));
+        return -1;
+    }
     task->arguments[0] = task->program;
     task->arguments[task->argument_count + 1] = NULL;
 
@@ -133,7 +160,15 @@ static int receive_task(int client_socket, struct task_request *task) {
 // Runs only in the forked child. Its stdout becomes the task output file;
 // worker diagnostics must stay on stderr after redirection.
 static void run_task_program(const struct task_request *task, const char *output_path,
-                             int pipe_descriptors[2]) {
+                             int pipe_descriptors[2], int listening_socket,
+                             int client_socket) {
+    // Drop the child's socket references before redirection can reuse their numbers.
+    // The parent keeps its own references for accepting clients and sending replies.
+    if (close(listening_socket) < 0 || close(client_socket) < 0) {
+        fprintf(stderr, "[WORKER] Could not close inherited worker sockets: %s.\n",
+                strerror(errno));
+        _exit(EXIT_FAILURE);
+    }
     close(pipe_descriptors[1]);
     // Execute only after both task streams are ready. _exit avoids flushing
     // stdio buffers inherited from the parent when child preparation fails.
@@ -164,8 +199,6 @@ static void run_task_program(const struct task_request *task, const char *output
         close(output_descriptor);
     }
 
-    // TODO: Close inherited listening/client sockets in the child so execvp does
-    // not prolong their lifetime; descriptor ownership needs a separate cleanup.
     execvp(task->arguments[0], task->arguments);
     fprintf(stderr, "[WORKER] Could not execute program %s: %s.\n",
             task->program, strerror(errno));
@@ -275,9 +308,11 @@ static int wait_for_task_process(pid_t child_process, const struct task_request 
     return -1;
 }
 
-// Borrows task data. Return 0 only after successful transfer and child exit;
+// Borrows task data and parent sockets; only the child closes its socket copies.
+// Return 0 only after successful transfer and child exit;
 // return -1 on preparation, transfer, signal-policy or child failure.
-static int execute_task(const struct task_request *task) {
+static int execute_task(const struct task_request *task, int listening_socket,
+                        int client_socket) {
     // Keep the original input path intact for opening the file in the parent.
     const char *input_basename = strrchr(task->input_file, '/');
     input_basename = input_basename ? input_basename + 1 : task->input_file;
@@ -305,7 +340,7 @@ static int execute_task(const struct task_request *task) {
         return -1;
     }
     if (child_process == 0) { // It's the child
-        run_task_program(task, output_path, pipe_descriptors);
+        run_task_program(task, output_path, pipe_descriptors, listening_socket, client_socket);
     }
 
     close(pipe_descriptors[0]);
@@ -361,9 +396,10 @@ static void simulate_failure_before_task(const struct task_request *task,
 // ********************************************************************
 // ************* CLIENT CONNECTION HANDLING
 
-// The failure counter is shared across connections and advances only for complete tasks.
-void connection_handler(int client_socket, int *requests_until_failure,
-                        int failure_request_number) {
+// Borrows the listener, owns the accepted socket and shares the failure counter.
+// The counter advances only for complete tasks.
+static void connection_handler(int listening_socket, int client_socket,
+                               int *requests_until_failure, int failure_request_number) {
     while (1) {
         struct task_request task = {0};
         printf("[WORKER] Waiting for a task from the connected client.\n");
@@ -376,7 +412,7 @@ void connection_handler(int client_socket, int *requests_until_failure,
         // checks if failure must be simulated and updates the number for it
         simulate_failure_before_task(&task, requests_until_failure, failure_request_number);
 
-        if (execute_task(&task) < 0) {
+        if (execute_task(&task, listening_socket, client_socket) < 0) {
             // TODO: Free the task on execution failure as part of resource cleanup.
             // Closing without K lets the client detect the uncompleted task.
             break;
@@ -563,7 +599,8 @@ int main(int argc, char *argv[]) {
         }
         printf("[WORKER] Client connected: address=%s; port (network byte order)=%u.\n",
                inet_ntoa(client_address.sin_addr), client_address.sin_port);
-        connection_handler(client_socket, &requests_until_failure, failure_request_number);
+        connection_handler(listening_socket, client_socket, &requests_until_failure,
+                           failure_request_number);
     }
     // ********************************************************************
 
