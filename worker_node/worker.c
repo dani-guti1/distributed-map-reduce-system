@@ -59,9 +59,12 @@ static int receive_task_string(int client_socket, char **value, const char *fiel
         return -1;
     }
 
-    // TODO: Validate length limits, allocation success and the terminating NUL before
-    // using untrusted strings; input hardening is outside this structural increment.
     *value = malloc(string_length);
+    if (*value == NULL) {
+        fprintf(stderr, "[WORKER] Could not allocate %d bytes for %s: %s.\n",
+                string_length, field_name, strerror(errno));
+        return -1;
+    }
     ssize_t received_bytes = receive_all(client_socket, *value, string_length);
     if (received_bytes != string_length) {
         if (received_bytes < 0) {
@@ -71,6 +74,12 @@ static int receive_task_string(int client_socket, char **value, const char *fiel
             printf("[WORKER] Client disconnected while receiving %s contents (%zd/%d bytes).\n",
                    field_name, received_bytes, string_length);
         }
+        return -1;
+    }
+
+    // Check before using the buffer as a C string. No bytes means no terminator.
+    if (received_bytes <= 0 || (*value)[received_bytes - 1] != '\0') {
+        fprintf(stderr, "[WORKER] Received %s without a terminating NUL.\n", field_name);
         return -1;
     }
 
