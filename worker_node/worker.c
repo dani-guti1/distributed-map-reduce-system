@@ -123,17 +123,17 @@ static int receive_task(int client_socket, struct task_request *task) {
 // Runs only in the forked child. Its stdout becomes the task output file;
 // worker diagnostics must stay on stderr after redirection.
 static void run_task_program(const struct task_request *task, const char *output_path,
-                             int block_pipe[2]) {
-    close(block_pipe[1]);
+                             int pipe_descriptors[2]) {
+    close(pipe_descriptors[1]);
     // Execute only after both task streams are ready. _exit avoids flushing
     // stdio buffers inherited from the parent when child preparation fails.
-    if (dup2(block_pipe[0], STDIN_FILENO) < 0) {
+    if (dup2(pipe_descriptors[0], STDIN_FILENO) < 0) {
         fprintf(stderr, "[WORKER] Could not redirect task input: %s.\n", strerror(errno));
-        close(block_pipe[0]);
+        close(pipe_descriptors[0]);
         _exit(EXIT_FAILURE);
     }
-    if (block_pipe[0] != STDIN_FILENO) {
-        close(block_pipe[0]);
+    if (pipe_descriptors[0] != STDIN_FILENO) {
+        close(pipe_descriptors[0]);
     }
 
     int output_descriptor = open(output_path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
@@ -159,7 +159,7 @@ static void run_task_program(const struct task_request *task, const char *output
     execvp(task->arguments[0], task->arguments);
     fprintf(stderr, "[WORKER] Could not execute program %s: %s.\n",
             task->program, strerror(errno));
-    exit(1);
+    _exit(EXIT_FAILURE);
 }
 
 // Borrows the pipe's write end; the caller closes it to deliver EOF to the child.
@@ -193,8 +193,44 @@ static void stream_task_block(const struct task_request *task, int pipe_write_de
     close(input_descriptor);
 }
 
-// Borrows task data. Returns -1 on fork failure, otherwise 0 after the existing
-// wait step; 0 does not certify program success (see the wait TODO below).
+// Reap only this task's child. Return 0 for normal exit with status zero, or -1.
+// Task data is borrowed only to identify the program and block in diagnostics.
+static int wait_for_task_process(pid_t child_process, const struct task_request *task) {
+    int child_status;
+    pid_t wait_result;
+    do {
+        // An interrupted wait has not collected the child; keep waiting for it.
+        wait_result = waitpid(child_process, &child_status, 0);
+    } while (wait_result < 0 && errno == EINTR);
+
+    if (wait_result < 0) {
+        fprintf(stderr, "[WORKER] Could not wait for program=%s; block=%d: %s.\n",
+                task->program, task->block_index, strerror(errno));
+        return -1;
+    }
+
+    // Decode the exit code only for a normal exit; signals have a separate status.
+    if (WIFEXITED(child_status)) {
+        int exit_status = WEXITSTATUS(child_status);
+        if (exit_status == EXIT_SUCCESS) {
+            printf("[WORKER] Task program completed: program=%s; block=%d; exit status=0.\n",
+                   task->program, task->block_index);
+            return 0;
+        }
+        fprintf(stderr, "[WORKER] Program=%s; block=%d exited with status %d.\n",
+                task->program, task->block_index, exit_status);
+    } else if (WIFSIGNALED(child_status)) {
+        fprintf(stderr, "[WORKER] Program=%s; block=%d terminated by signal %d.\n",
+                task->program, task->block_index, WTERMSIG(child_status));
+    } else {
+        fprintf(stderr, "[WORKER] Program=%s; block=%d returned an unexpected child status.\n",
+                task->program, task->block_index);
+    }
+    return -1;
+}
+
+// Borrows task data. Return 0 for a successful child exit, or -1 on setup/wait
+// failure or an unsuccessful exit. Transfer error propagation is still pending.
 static int execute_task(const struct task_request *task) {
     // Keep the original input path intact for opening the file in the parent.
     const char *input_basename = strrchr(task->input_file, '/');
@@ -209,27 +245,28 @@ static int execute_task(const struct task_request *task) {
     printf("[WORKER] Starting program=%s; input=%s; block=%d; output=%s.\n",
            task->program, task->input_file, task->block_index, output_path);
 
-    int block_pipe[2];
-    // TODO: Check pipe creation and close both ends if fork fails; existing error
-    // paths remain unchanged until the resource-handling increment.
-    pipe(block_pipe);
+    int pipe_descriptors[2];
+    if (pipe(pipe_descriptors) < 0) {
+        perror("[WORKER] Could not create task input pipe");
+        return -1;
+    }
     pid_t child_process = fork();
     if (child_process < 0) {
         perror("[WORKER] Could not create task process");
+        // No child owns the read end when fork fails; both ends remain ours.
+        close(pipe_descriptors[0]);
+        close(pipe_descriptors[1]);
         return -1;
     }
-    if (child_process == 0) {
-        run_task_program(task, output_path, block_pipe);
+    if (child_process == 0) { // It's the child
+        run_task_program(task, output_path, pipe_descriptors);
     }
 
-    close(block_pipe[0]);
-    stream_task_block(task, block_pipe[1]);
+    close(pipe_descriptors[0]);
+    stream_task_block(task, pipe_descriptors[1]);
     // EOF lets the processing program finish even when the final block is short.
-    close(block_pipe[1]);
-    // TODO: Use waitpid for this child, handle interruption and inspect exit status
-    // before acknowledging success; changing the failure protocol is deferred.
-    wait(NULL);
-    return 0;
+    close(pipe_descriptors[1]);
+    return wait_for_task_process(child_process, task);
 }
 
 // ************* END OF TASK EXECUTION
@@ -287,10 +324,11 @@ void connection_handler(int client_socket, int *requests_until_failure,
 
         if (execute_task(&task) < 0) {
             // TODO: Free the task on execution failure as part of resource cleanup.
+            // Closing without K lets the client detect the uncompleted task.
             break;
         }
 
-        // Preserve the existing one-byte acknowledgment after the execution step.
+        // Acknowledge only after the task child has exited successfully.
         char acknowledgment = 'K';
         if (send_all(client_socket, &acknowledgment, sizeof(acknowledgment)) < 0) {
             perror("[WORKER] Could not send task acknowledgment");
