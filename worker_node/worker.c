@@ -547,9 +547,10 @@ static int register_with_manager(const char *manager_host, const char *manager_p
         close(manager_socket);
         printf("[WORKER] Registration confirmed; manager connection closed.\n");
     } else {
-        // TODO: Report the unexpected reply without errno in the diagnostics fix;
-        // the current perror behavior is retained in this structural increment.
-        perror("[WORKER] Unexpected manager registration reply; expected K");
+        // A protocol mismatch does not set errno; hex also identifies nonprintable bytes.
+        fprintf(stderr, "[WORKER] Unexpected manager registration reply: "
+                "received byte 0x%02X; expected 'K'.\n",
+                (unsigned int) (unsigned char) registration_reply);
         close(manager_socket);
         return -1;
     }
@@ -594,9 +595,9 @@ int main(int argc, char *argv[]) {
            worker_port_in_network_order);
     // ********************************************************************
 
-    // TODO: Close the listener on registration failure in a resource-cleanup
-    // increment; this extraction preserves the existing error paths.
     if (register_with_manager(argv[1], argv[2], worker_port_in_network_order) < 0) {
+        // main owns the listener; registration failure prevents serving tasks.
+        close(listening_socket);
         return 1;
     }
 
