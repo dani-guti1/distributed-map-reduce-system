@@ -32,6 +32,21 @@ struct task_request {
     char **arguments;
 };
 
+// Release a complete or partially received task; the caller still owns its sockets.
+static void free_task_request(struct task_request *task) {
+    if (task->arguments != NULL) {
+        // Index 0 aliases program. Unreceived argument slots are initialized to NULL.
+        for (int argument_index = 0; argument_index < task->argument_count; argument_index++) {
+            free(task->arguments[argument_index + 1]);
+        }
+        free(task->arguments);
+    }
+    free(task->program);
+    free(task->input_file);
+    free(task->output_directory);
+    *task = (struct task_request) {0};
+}
+
 // Return 0 after receiving the field, or -1 if the connection cannot supply it.
 // The caller retains ownership of the socket.
 static int receive_task_integer(int client_socket, int *value, const char *field_name) {
@@ -133,6 +148,10 @@ static int receive_task(int client_socket, struct task_request *task) {
         fprintf(stderr, "[WORKER] Could not allocate argument array for %d arguments: %s.\n",
                 task->argument_count, strerror(errno));
         return -1;
+    }
+    // Make cleanup safe if reception stops before all arguments have arrived.
+    for (int argument_index = 0; argument_index < task->argument_count; argument_index++) {
+        task->arguments[argument_index + 1] = NULL;
     }
     task->arguments[0] = task->program;
     task->arguments[task->argument_count + 1] = NULL;
@@ -316,9 +335,10 @@ static int execute_task(const struct task_request *task, int listening_socket,
     // Keep the original input path intact for opening the file in the parent.
     const char *input_basename = strrchr(task->input_file, '/');
     input_basename = input_basename ? input_basename + 1 : task->input_file;
-    // Existing suffix budget: '/', '-', five block digits, and the terminating NUL.
-    // TODO: Size the path for arbitrary block indices and bound stack allocation;
-    // more than five digits can truncate it. Path hardening is deferred.
+    // By design, output names use five decimal digits with leading zeros.
+    // This assumes at most 100,000 blocks per input file (indices 0..99,999).
+    // The limit is not enforced here; larger indices can truncate the output path.
+    // Suffix budget: '/', '-', five block digits, and the terminating NUL.
     int output_path_length = strlen(task->output_directory) + strlen(input_basename) + 8;
     char output_path[output_path_length];
     snprintf(output_path, output_path_length, "%s/%s-%05d",
@@ -404,8 +424,7 @@ static void connection_handler(int listening_socket, int client_socket,
         struct task_request task = {0};
         printf("[WORKER] Waiting for a task from the connected client.\n");
         if (receive_task(client_socket, &task) < 0) {
-            // TODO: Release partially received task data before closing the connection;
-            // the existing leak is retained pending a separate resource-cleanup increment.
+            free_task_request(&task);
             break;
         }
 
@@ -413,7 +432,7 @@ static void connection_handler(int listening_socket, int client_socket,
         simulate_failure_before_task(&task, requests_until_failure, failure_request_number);
 
         if (execute_task(&task, listening_socket, client_socket) < 0) {
-            // TODO: Free the task on execution failure as part of resource cleanup.
+            free_task_request(&task);
             // Closing without K lets the client detect the uncompleted task.
             break;
         }
@@ -427,12 +446,8 @@ static void connection_handler(int listening_socket, int client_socket,
                    task.input_file, task.block_index);
         }
 
-        // Release the task paths owned by this handler.
-        // TODO: Free the argument strings and array after execution; they currently leak.
-        // Resource cleanup changes are deferred to a separate increment.
-        free(task.program);
-        free(task.input_file);
-        free(task.output_directory);
+        // The response attempt is finished; neither outcome needs the task data.
+        free_task_request(&task);
     }
 
     // The handler owns the accepted client socket.
