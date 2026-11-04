@@ -16,6 +16,7 @@
 #include <sys/sendfile.h>
 #include <errno.h>
 #include <limits.h>
+#include <signal.h>
 
 // ********************************************************************
 // ************* TASK RECEPTION
@@ -162,26 +163,34 @@ static void run_task_program(const struct task_request *task, const char *output
     _exit(EXIT_FAILURE);
 }
 
-// Borrows the pipe's write end; the caller closes it to deliver EOF to the child.
-static void stream_task_block(const struct task_request *task, int pipe_write_descriptor) {
-    // TODO: Check input open failure and propagate transfer errors to the caller;
-    // the existing acknowledgment policy is preserved in this structural increment.
+// Owns the input descriptor and borrows the pipe's write end.
+// Return 0 after sending the block or reaching EOF, or -1 on input/transfer error.
+static int stream_task_block(const struct task_request *task, int pipe_write_descriptor) {
     int input_descriptor = open(task->input_file, O_RDONLY);
+    if (input_descriptor < 0) {
+        fprintf(stderr, "[WORKER] Could not open task input=%s; block=%d: %s.\n",
+                task->input_file, task->block_index, strerror(errno));
+        return -1;
+    }
+
     off_t input_offset = (off_t) task->block_index * task->block_size;
     int bytes_remaining = task->block_size;
+    int transfer_result = 0;
     printf("[WORKER] Streaming input=%s; block=%d; offset=%ld; maximum bytes=%d.\n",
            task->input_file, task->block_index, input_offset, bytes_remaining);
 
-    // sendfile updates input_offset after each transfer. The final block can be
-    // shorter than block_size, so reaching EOF also ends the transfer.
+    // sendfile advances the offset; a short write leaves more bytes to send.
+    // EOF is valid because the final block can be shorter than block_size.
     while (bytes_remaining > 0) {
-        int bytes_sent = sendfile(pipe_write_descriptor, input_descriptor,
-                                 &input_offset, bytes_remaining);
+        ssize_t bytes_sent = sendfile(pipe_write_descriptor, input_descriptor,
+                                     &input_offset, bytes_remaining);
         if (bytes_sent < 0) {
-            // TODO: Handle EINTR and SIGPIPE when the child stops reading; robust
-            // transfer recovery is deferred to an error-handling increment.
+            if (errno == EINTR) {
+                continue;
+            }
             fprintf(stderr, "[WORKER] Could not stream input=%s; block=%d: %s.\n",
                     task->input_file, task->block_index, strerror(errno));
+            transfer_result = -1;
             break;
         }
         if (bytes_sent == 0) {
@@ -191,6 +200,34 @@ static void stream_task_block(const struct task_request *task, int pipe_write_de
     }
 
     close(input_descriptor);
+    return transfer_result;
+}
+
+// Called only by the sequential parent after fork, so the child does not inherit
+// this temporary signal policy. The caller still owns and closes the pipe.
+static int stream_task_block_safely(const struct task_request *task,
+                                  int pipe_write_descriptor) {
+    struct sigaction ignored_signal = {0};
+    struct sigaction previous_signal;
+    ignored_signal.sa_handler = SIG_IGN;
+    sigemptyset(&ignored_signal.sa_mask);
+
+    // A closed reader must produce EPIPE instead of terminating the worker.
+    if (sigaction(SIGPIPE, &ignored_signal, &previous_signal) < 0) {
+        fprintf(stderr, "[WORKER] Could not ignore SIGPIPE for input=%s; block=%d: %s.\n",
+                task->input_file, task->block_index, strerror(errno));
+        return -1;
+    }
+
+    int transfer_result = stream_task_block(task, pipe_write_descriptor);
+
+    // Restore the prior disposition even when opening or transferring failed.
+    if (sigaction(SIGPIPE, &previous_signal, NULL) < 0) {
+        fprintf(stderr, "[WORKER] Could not restore SIGPIPE for input=%s; block=%d: %s.\n",
+                task->input_file, task->block_index, strerror(errno));
+        return -1;
+    }
+    return transfer_result;
 }
 
 // Reap only this task's child. Return 0 for normal exit with status zero, or -1.
@@ -229,8 +266,8 @@ static int wait_for_task_process(pid_t child_process, const struct task_request 
     return -1;
 }
 
-// Borrows task data. Return 0 for a successful child exit, or -1 on setup/wait
-// failure or an unsuccessful exit. Transfer error propagation is still pending.
+// Borrows task data. Return 0 only after successful transfer and child exit;
+// return -1 on preparation, transfer, signal-policy or child failure.
 static int execute_task(const struct task_request *task) {
     // Keep the original input path intact for opening the file in the parent.
     const char *input_basename = strrchr(task->input_file, '/');
@@ -263,10 +300,18 @@ static int execute_task(const struct task_request *task) {
     }
 
     close(pipe_descriptors[0]);
-    stream_task_block(task, pipe_descriptors[1]);
+    int transfer_result = stream_task_block_safely(task, pipe_descriptors[1]);
     // EOF lets the processing program finish even when the final block is short.
     close(pipe_descriptors[1]);
-    return wait_for_task_process(child_process, task);
+    // Always reap the child, including after a failed transfer. Returning early
+    // would leave its status uncollected and could retain a zombie process.
+    int child_result = wait_for_task_process(child_process, task);
+    if (transfer_result < 0 || child_result < 0) {
+        return -1;
+    }
+    printf("[WORKER] Task execution succeeded: input=%s; block=%d.\n",
+           task->input_file, task->block_index);
+    return 0;
 }
 
 // ************* END OF TASK EXECUTION
@@ -328,7 +373,7 @@ void connection_handler(int client_socket, int *requests_until_failure,
             break;
         }
 
-        // Acknowledge only after the task child has exited successfully.
+        // Acknowledge only after both input transfer and task execution succeeded.
         char acknowledgment = 'K';
         if (send_all(client_socket, &acknowledgment, sizeof(acknowledgment)) < 0) {
             perror("[WORKER] Could not send task acknowledgment");
