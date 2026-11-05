@@ -91,6 +91,21 @@ static int validate_map_paths(struct map_config *config) {
     return 0;
 }
 
+// Accept a complete decimal value in 1..INT_MAX; write the result only on success.
+// Preserve atoi's leading whitespace and optional sign syntax for valid values.
+static int parse_positive_integer(const char *text, int *value) {
+    char *conversion_end;
+    errno = 0;
+    long parsed_value = strtol(text, &conversion_end, 10);
+    if (conversion_end == text || *conversion_end != '\0' || errno == ERANGE ||
+        parsed_value < 1 || parsed_value > INT_MAX) {
+        return -1;
+    }
+
+    *value = (int) parsed_value;
+    return 0;
+}
+
 // Return 0 for a usable configuration or -1 after reporting invalid arguments.
 // The caller must not use partially populated configuration on failure.
 static int parse_map_arguments(int argc, char *argv[], struct map_config *config) {
@@ -106,10 +121,14 @@ static int parse_map_arguments(int argc, char *argv[], struct map_config *config
     }
     config->manager_host = argv[1];
     config->manager_port = argv[2];
-    // TODO: Replace atoi with checked conversion to reject trailing text and
-    // out-of-range numbers; validation changes are deferred from this extraction.
-    config->worker_count = atoi(argv[3]);
-    config->block_size = atoi(argv[4]);
+    if (parse_positive_integer(argv[3], &config->worker_count) < 0) {
+        fprintf(stderr, "[MAP] Invalid worker count: %s.\n", argv[3]);
+        return -1;
+    }
+    if (parse_positive_integer(argv[4], &config->block_size) < 0) {
+        fprintf(stderr, "[MAP] Invalid block size: %s.\n", argv[4]);
+        return -1;
+    }
     config->input_path = argv[5];
     config->output_directory = argv[6];
     config->program_path = argv[7];
@@ -117,14 +136,6 @@ static int parse_map_arguments(int argc, char *argv[], struct map_config *config
     config->program_argument_count = argc - 8;
     config->program_arguments = argv + 8;
 
-    if (config->worker_count < 1) {
-        fprintf(stderr, "[MAP] Invalid worker count: %s.\n", argv[3]);
-        return -1;
-    }
-    if (config->block_size < 1) {
-        fprintf(stderr, "[MAP] Invalid block size: %s.\n", argv[4]);
-        return -1;
-    }
     return validate_map_paths(config);
 }
 
@@ -393,8 +404,6 @@ static int connect_reserved_worker(const struct worker_endpoint *endpoint,
 // handles connection cleanup and task retries.
 static int send_task_string(int worker_socket, const char *value, const char *field_name) {
     size_t string_length = strlen(value) + 1;
-    // TODO: Reject lengths exceeding INT_MAX before encoding the signed protocol
-    // field; length validation is deferred to a separate protocol-hardening increment.
     int length_in_network_order = htonl((int) string_length);
     if (send_all(worker_socket, &length_in_network_order, sizeof(int)) < 0) {
         fprintf(stderr, "[MAP] Could not send %s length to socket %d: %s.\n",
@@ -598,8 +607,7 @@ int main(int argc, char *argv[]) {
 
     int manager_socket = request_worker_reservation(&config);
     if (manager_socket < 0) {
-        // TODO: Free the collected input paths on reservation-request failure;
-        // the existing cleanup gap is deferred from this structural increment.
+        free_inputs(files, file_count);
         return 1;
     }
 
@@ -637,8 +645,13 @@ int main(int argc, char *argv[]) {
         struct worker_endpoint endpoint;
         // Consume every reserved endpoint, even when no initial tasks remain.
         if (receive_worker_endpoint(manager_socket, &endpoint) < 0) {
-            // TODO: Free input paths and close already connected workers on this
-            // early exit; resource cleanup is deferred from this extraction.
+            // Only admitted records own sockets; failed initial sends close theirs.
+            for (int worker_index = 0; worker_index < worker_record_count; worker_index++) {
+                close(workers[worker_index].socket);
+            }
+            printf("[MAP] Closed %d worker connections after reservation reply failure.\n",
+                   worker_record_count);
+            free_inputs(files, file_count);
             close(manager_socket);
             printf("[MAP] Manager connection closed after reservation reply failure.\n");
             return 2;
