@@ -153,7 +153,7 @@ typedef struct input_entry {
 
 static void free_inputs(input_entry *files, size_t file_count) {
     // Each path has its own allocation, independent of the entry array.
-    for (size_t file_index = 0; file_index < file_count; file_index++) {
+    for (ssize_t file_index = 0; file_index < file_count; file_index++) {
         free(files[file_index].path);
     }
     free(files);
