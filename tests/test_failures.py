@@ -1,0 +1,181 @@
+"""Test pending-task recovery with real nodes and controlled task completion."""
+import collections
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class PendingTaskTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.artifacts = Path(tempfile.mkdtemp(prefix='map-pending-tests-'))
+        print(f'Artifacts: {cls.artifacts}', flush=True)
+        cls.build = cls.artifacts / 'build'
+        cls.build.mkdir()
+        # Copy sources, dereferencing shared links; never reuse existing binaries.
+        with (cls.artifacts / 'build.log').open('w') as log:
+            for module in ('manager_node', 'worker_node', 'client_node', 'programas'):
+                destination = cls.build / module
+                destination.mkdir()
+                for source in (ROOT / module).iterdir():
+                    if source.suffix in ('.c', '.h') or source.name == 'Makefile':
+                        shutil.copy2(source, destination / source.name)
+                for target in ('clean', 'all'):
+                    subprocess.run(['make', '-C', str(destination), target],
+                                   stdout=log, stderr=subprocess.STDOUT,
+                                   check=True, timeout=30)
+
+    def setUp(self):
+        self.directory = self.artifacts / self._testMethodName
+        self.directory.mkdir()
+        self.output = self.directory / 'output'
+        self.output.mkdir()
+        self.gates = self.directory / 'gates'
+        self.gates.mkdir()
+        self.processes = []
+        self.addCleanup(self.stop_processes)
+
+    def stop_processes(self):
+        # Each process group includes any processing children owned by that node.
+        for process in reversed(self.processes):
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        for process in self.processes:
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait(timeout=3)
+
+    def start(self, name, arguments):
+        with (self.directory / f'{name}.log').open('w') as log:
+            process = subprocess.Popen(['stdbuf', '-oL', '-eL', *map(str, arguments)],
+                                       cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
+                                       start_new_session=True)
+        self.processes.append(process)
+        return process
+
+    def log(self, name='map'):
+        return (self.directory / f'{name}.log').read_text()
+
+    def wait_for(self, name, text):
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            if text in self.log(name):
+                return
+            time.sleep(0.01)
+        self.fail(f'Missing {text!r} in {name}; artifacts: {self.directory}\n{self.log(name)}')
+
+    def launch_job(self, limits, task_count=8, block_size=11):
+        with socket.socket() as probe:
+            probe.bind(('127.0.0.1', 0))
+            port = probe.getsockname()[1]
+        self.start('manager', [self.build / 'manager_node/manager', port])
+        self.wait_for('manager', 'Listening socket ready')
+        self.workers = []
+        for index, limit in enumerate(limits):
+            arguments = [self.build / 'worker_node/worker', '127.0.0.1', port]
+            if limit is not None:
+                arguments.append(limit)
+            self.workers.append(self.start(f'worker-{index}', arguments))
+            # Registration order is synchronized by acknowledgment, not a sleep.
+            self.wait_for(f'worker-{index}', 'Registration confirmed')
+        self.blocks = [(f'{index:02d}'.encode() + b'aBzX09!?_' * block_size)[:block_size]
+                       for index in range(task_count)]
+        if task_count > len(limits):
+            self.blocks[-1] = self.blocks[-1][:-1]
+        input_path = self.directory / 'input.txt'
+        input_path.write_bytes(b''.join(self.blocks))
+        self.client = self.start('map', [self.build / 'client_node/map', '127.0.0.1',
+                                        port, len(limits), block_size, input_path,
+                                        self.output, sys.executable,
+                                        ROOT / 'tests/gated_swap_case.py', self.gates])
+        self.wait_for('map', 'Initial dispatch complete')
+
+    def release(self, task='all'):
+        (self.gates / task).touch()
+
+    def verify_success(self, expected_retries):
+        self.assertEqual(self.client.wait(timeout=15), 0, self.log())
+        self.assertIn('All tasks completed and confirmed.', self.log())
+        expected = {f'input.txt-{index:05d}': block.swapcase()
+                    for index, block in enumerate(self.blocks)}
+        self.assertEqual({path.name: path.read_bytes() for path in self.output.iterdir()},
+                         expected)
+        confirmations = re.findall(r'Task (\d+) confirmed by worker', self.log())
+        self.assertCountEqual(confirmations, map(str, range(1, len(self.blocks) + 1)))
+        pending = collections.deque()
+        retries = 0
+        for line in self.log().splitlines():
+            queued = re.search(r'Task (\d+) queued in FIFO', line)
+            assigned = re.search(r'Reassigning pending task (\d+)', line)
+            if queued:
+                pending.append(queued.group(1))
+            elif assigned:
+                self.assertTrue(pending, line)
+                self.assertEqual(assigned.group(1), pending.popleft(), line)
+                retries += 1
+            elif 'Assigning new task' in line:
+                self.assertFalse(pending, line)
+        self.assertFalse(pending)
+        self.assertEqual(retries, expected_retries)
+
+    def test_no_failures(self):
+        self.launch_job([None, None], block_size=7)
+        self.release()
+        self.verify_success(0)
+
+    def test_first_request_failure(self):
+        self.launch_job([1, None])
+        self.wait_for('map', 'Task 1 queued in FIFO')
+        self.assertEqual(self.workers[0].wait(timeout=3), 1)
+        self.release()
+        self.verify_success(1)
+
+    def test_multiple_pending_tasks_use_fifo(self):
+        self.launch_job([1, 1, None])
+        self.wait_for('map', 'pending: 2')
+        self.release()
+        self.verify_success(2)
+
+    def test_failure_on_second_request(self):
+        self.launch_job([2, None], block_size=17)
+        self.release('00')
+        self.wait_for('map', 'Task 3 queued in FIFO')
+        self.assertEqual(self.workers[0].wait(timeout=3), 1)
+        self.assertIn('Simulated failure before executing request 2', self.log('worker-0'))
+        self.release()
+        self.verify_success(1)
+
+    def test_task_count_equals_worker_count(self):
+        self.launch_job([1, None], task_count=2)
+        self.wait_for('map', 'Task 1 queued in FIFO')
+        self.release()
+        self.verify_success(1)
+        self.assertNotIn('Assigning new task', self.log())
+        self.assertIn('Worker available and connected', self.log())
+
+    def test_all_workers_fail_with_status_three(self):
+        self.launch_job([1, 1], task_count=3)
+        self.assertEqual(self.client.wait(timeout=8), 3, self.log())
+        self.assertIn('No workers available with unfinished work', self.log())
+        self.assertNotIn('All tasks completed', self.log())
+        self.assertEqual(list(self.output.iterdir()), [])
+        for worker in self.workers:
+            self.assertEqual(worker.wait(timeout=3), 1)
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)
