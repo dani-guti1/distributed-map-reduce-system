@@ -1,4 +1,4 @@
-# Pending-task reassignment validation
+# Task reassignment validation
 
 ## Run
 
@@ -24,8 +24,10 @@ runs the real protocol. `gated_swap_case.py` is a processing fixture invoked thr
 Python: it waits for a gate file, then swaps ASCII case. Gates prevent healthy
 workers from finishing before the required failures have been observed. For the
 second-request failure, only the failing worker's first task is initially released.
-This deliberately exercises the section's assumption that no idle worker exists
-when a failure is detected. Timeouts turn hangs into test errors. Cleanup terminates
+The original six cases exercise the pending-task section. The connected-worker
+cases release selected tasks before triggering failure, so workers are already idle.
+They use SIGKILL on test-owned worker process groups to control failure timing;
+one also uses the real optional request limit of 2 during reassignment. Timeouts turn hangs into test errors. Cleanup terminates
 only process groups started by the test, including processing children.
 
 ## Scenarios and expected outcomes
@@ -43,7 +45,8 @@ Success cases compare the exact set of output filenames and all output bytes,
 including a short final block when tasks exceed workers. They check that each
 task is confirmed exactly once and reconstruct the pending queue from map logs
 to verify FIFO order and priority over new tasks. Assertions depend on existing
-English runtime messages; no production diagnostic was changed.
+English runtime messages. The availability message now records entry into the
+worker FIFO on every completion; its assertions and FIFO checks use that format.
 
 ## Executed results — 2026-11-05
 
@@ -60,20 +63,61 @@ Command: `python3 -B tests/test_failures.py`
 
 ## Limits and following increments
 
-This verifies the pending-task section's constrained scenario, not full fault
-tolerance. It does not cover send failures, malformed peers, directory input,
-invalid arguments, arbitrary timing, or a task failing again after reassignment.
+This verifies pending-task recovery and connected idle-worker FIFO reuse, not
+full fault tolerance. It does not cover send failures, malformed peers, directory
+input, invalid arguments, or every possible event timing.
 The ephemeral manager port is selected by binding and closing a probe socket;
 there is a small external port-reuse race before the manager binds it.
 
-TODO: In the next approved client_node/map.c increment, implement and test immediate
-reassignment to connected idle workers in FIFO availability order. Currently the
-failure branch only queues work, so pending work can remain blocked if no busy
-worker remains to trigger selection. This behavior was identified by inspection,
-not exercised by this suite; the current increment authorizes tests only.
+The connected-worker TODO recorded on 2026-11-05 is resolved by the
+2026-11-06 increment below.
 
 TODO: In a subsequent approved client_node/map.c increment, retain unused reserved
 endpoints and try them when no connected idle worker is available. Initial dispatch
 currently discards their addresses when input tasks run out. Test fewer tasks than
 reserved workers, including unreachable unused workers. This is the following
 assignment section and is outside the present validation scope.
+
+
+## Connected available workers — 2026-11-06
+
+Implementation: `client_node/map.c` now keeps a separate FIFO of worker indices.
+Every confirmed completion appends the worker. After each response or disconnect,
+`dispatch_available_workers` pairs the oldest available worker with the oldest
+pending task, or new input when no pending task exists. Disconnected idle workers
+are removed without changing the relative order of survivors. Send failure returns
+the task to the pending FIFO and discards that worker. Initial dispatch, protocol,
+CLI, manager, worker, and protected registry sources remain unchanged.
+
+The queue uses array compaction on removal (linear in the number of idle workers)
+for simple ownership and no stale entries. Availability means the order observed
+by map. `select` supplies a set, so events ready together are processed in worker
+array order; exact remote completion timestamps are not available.
+
+New scenarios:
+
+| Test | Expected and observed result |
+| --- | --- |
+| B becomes idle before A; C fails; B finishes recovered task; D fails | First retry goes to B, second to A; B rejoins the tail |
+| Oldest idle worker disconnects before busy worker fails | Disconnected entry removed; retry goes to surviving idle worker |
+| Reassigned task reaches worker with request limit 2 | Worker fails on retry; task is recovered by next idle worker |
+
+These cases reconstruct worker FIFO events from logs, reject duplicate queue
+entries, check recipient sockets, and also run the existing output, task FIFO,
+and exactly-once confirmation checks. Controlled process-group termination avoids
+leaving a processing child that could overwrite a recovered task's output.
+
+Executed checks:
+
+- `python3 -B tests/test_failures.py`: **9 passed**, 3.330 seconds, exit 0.
+- All four modules built cleanly with their existing Makefiles and `-Wall`:
+  **no warnings** in the inspected build log.
+- `git diff --check`: passed.
+- Artifacts: `/tmp/map-pending-tests-gdnxqzdi`.
+- Earlier regression run after the production edit: original **6 passed**,
+  2.783 seconds; artifacts `/tmp/map-pending-tests-ke509s18`.
+
+Remaining work: unused reserved endpoints are still deferred to the next approved
+increment. The matching TODO is now next to the `unassigned_task_count == 0`
+branch in initial dispatch in `client_node/map.c`. No claim is made that the
+unconnected-worker section is implemented or tested.

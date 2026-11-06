@@ -132,6 +132,74 @@ class PendingTaskTests(unittest.TestCase):
         self.assertFalse(pending)
         self.assertEqual(retries, expected_retries)
 
+    def worker_socket(self, index):
+        match = re.search(rf'Sending initial task {index + 1}:.*socket=(\d+)', self.log())
+        self.assertIsNotNone(match)
+        return match.group(1)
+
+    def make_available(self, index):
+        self.release(f'{index:02d}')
+        self.wait_for('map', f'Worker available and connected on socket {self.worker_socket(index)};')
+
+    def crash_worker(self, index):
+        # Kill the processing child too: it must not overwrite a recovered output.
+        os.killpg(self.workers[index].pid, signal.SIGKILL)
+        self.workers[index].wait(timeout=3)
+
+    def verify_worker_fifo(self):
+        available = collections.deque()
+        for line in self.log().splitlines():
+            joined = re.search(r'Worker available and connected on socket (\d+);', line)
+            assigned = re.search(r'(?:Reassigning pending task|Assigning new task).*socket (\d+)', line)
+            disconnected = re.search(r'Available worker disconnected \(socket (\d+)\)', line)
+            if joined:
+                self.assertNotIn(joined.group(1), available)
+                available.append(joined.group(1))
+            elif assigned:
+                self.assertTrue(available, line)
+                self.assertEqual(available.popleft(), assigned.group(1), line)
+            elif disconnected:
+                available.remove(disconnected.group(1))
+
+    def test_idle_workers_follow_availability_order_and_rejoin_tail(self):
+        self.launch_job([None, None, None, None], task_count=4)
+        self.make_available(1)
+        self.make_available(0)
+        self.crash_worker(2)
+        self.wait_for('map', f'Reassigning pending task 3 in FIFO order to socket {self.worker_socket(1)}.')
+        self.release('02')
+        self.wait_for('map', 'Task 3 confirmed by worker')
+        # The recovered worker rejoins behind worker 0, which is still waiting.
+        self.crash_worker(3)
+        self.wait_for('map', f'Reassigning pending task 4 in FIFO order to socket {self.worker_socket(0)}.')
+        self.release()
+        self.verify_success(2)
+        self.verify_worker_fifo()
+
+    def test_disconnected_idle_worker_is_removed(self):
+        self.launch_job([None, None, None], task_count=3)
+        self.make_available(1)
+        self.make_available(0)
+        self.crash_worker(1)
+        self.wait_for('map', f'Available worker disconnected (socket {self.worker_socket(1)})')
+        self.crash_worker(2)
+        self.wait_for('map', f'Reassigning pending task 3 in FIFO order to socket {self.worker_socket(0)}.')
+        self.release()
+        self.verify_success(1)
+        self.verify_worker_fifo()
+
+    def test_reassigned_task_survives_another_worker_failure(self):
+        self.launch_job([None, 2, None], task_count=3)
+        self.make_available(1)
+        self.make_available(0)
+        self.crash_worker(2)
+        self.wait_for('map', f'Reassigning pending task 3 in FIFO order to socket {self.worker_socket(0)}.')
+        self.assertEqual(self.workers[1].wait(timeout=3), 1)
+        self.assertIn('Simulated failure before executing request 2', self.log('worker-1'))
+        self.release()
+        self.verify_success(2)
+        self.verify_worker_fifo()
+
     def test_no_failures(self):
         self.launch_job([None, None], block_size=7)
         self.release()
