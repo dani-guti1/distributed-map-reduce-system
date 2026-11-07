@@ -63,8 +63,8 @@ Command: `python3 -B tests/test_failures.py`
 
 ## Limits and following increments
 
-This verifies pending-task recovery and connected idle-worker FIFO reuse, not
-full fault tolerance. It does not cover send failures, malformed peers, directory
+This verifies pending-task recovery, connected idle-worker FIFO reuse, and
+recovery through unused reservations under the assignment failure model. It does not cover send failures, malformed peers, directory
 input, invalid arguments, or every possible event timing.
 The ephemeral manager port is selected by binding and closing a probe socket;
 there is a small external port-reuse race before the manager binds it.
@@ -72,11 +72,7 @@ there is a small external port-reuse race before the manager binds it.
 The connected-worker TODO recorded on 2026-11-05 is resolved by the
 2026-11-06 increment below.
 
-TODO: In a subsequent approved client_node/map.c increment, retain unused reserved
-endpoints and try them when no connected idle worker is available. Initial dispatch
-currently discards their addresses when input tasks run out. Test fewer tasks than
-reserved workers, including unreachable unused workers. This is the following
-assignment section and is outside the present validation scope.
+The unused-reservation TODO is resolved by the final increment documented below.
 
 
 ## Connected available workers — 2026-11-06
@@ -117,7 +113,78 @@ Executed checks:
 - Earlier regression run after the production edit: original **6 passed**,
   2.783 seconds; artifacts `/tmp/map-pending-tests-ke509s18`.
 
-Remaining work: unused reserved endpoints are still deferred to the next approved
-increment. The matching TODO is now next to the `unassigned_task_count == 0`
-branch in initial dispatch in `client_node/map.c`. No claim is made that the
-unconnected-worker section is implemented or tested.
+At the end of this increment, unused reserved endpoints were still deferred.
+That TODO and the corresponding initial-dispatch code marker are resolved by the
+final increment below. The per-event scheduling described above was subsequently
+changed to per-readiness-batch scheduling for safe descriptor reuse.
+
+
+## Reserved workers not yet connected — 2026-11-06
+
+Implemented in `client_node/map.c`, retaining the user-defined
+`worker_complete_info` name. Each received endpoint now owns a stable record in
+reservation order, even when the worker is not connected or a connection fails.
+The new `enum worker_state` documents four states:
+
+- `WORKER_RESERVED`: reserved, with no connection attempt yet.
+- `WORKER_AVAILABLE`: connected and waiting for a task.
+- `WORKER_BUSY`: connected with an assigned task.
+- `WORKER_FAILED`: discarded for the remainder of the job, never retried.
+
+Only AVAILABLE/BUSY records own a socket; RESERVED/FAILED use -1 and never enter
+`select`. The active count measures connected workers, not reservation records.
+
+The scheduler first drains the available-worker FIFO. When pending work remains
+with no idle connection, it tries unused endpoints in reservation order, discards
+unreachable workers, and sends through the existing task protocol. An unsuccessful
+connection does not consume a task. Successful connections join the available FIFO
+before assignment. A failed replacement may itself be replaced. Exhausted reserves
+leave work pending for a busy worker, or produce exit 3 if no connection remains.
+Initial send failures can also reach recovery before the exhaustion check.
+
+All responses in a `select` readiness batch are processed before opening new
+connections. This prevents interpreting an old readiness bit as belonging to a
+replacement that reused the same descriptor. Availability events ready together
+are still recorded in worker-array order. The replacement-chain trace below
+actually reused descriptor 4 for workers 1, 2, and 3 and completed successfully.
+
+The initial no-worker error now uses the common unfinished-work exit-3 path.
+The initial dispatch summary reports connected workers rather than total records.
+Tests were reviewed for diagnostic dependencies; new reservation traces identify
+retention, connection attempts, unreachable endpoints, and successful connections.
+
+New scenarios (all executed):
+
+| Scenario | Expected and observed result |
+| --- | --- |
+| One task, three healthy reservations | Only first worker connected; no unnecessary recovery attempts |
+| Only active worker fails | First unused worker recovers task; remaining spare untouched |
+| First unused worker started with argument 0 | Skip it, use next reservation in order |
+| Every unused worker started with argument 0 | Exit 3 after all candidates attempted |
+| Reserves unreachable but another connected worker is busy | Keep task pending; busy worker later completes both tasks |
+| Connected worker idle and an unused reservation exists | Idle worker receives retry; unused reservation stays unconnected |
+| First replacement also fails on request 1 | Next reservation recovers the same task |
+| Initial worker unreachable | Next worker receives original task; spare remains unused |
+| Every initial connection fails | Exit 3, no output or success announcement |
+
+Argument-0 workers are explicitly awaited before starting map, ensuring the test
+really exercises an unreachable registered endpoint. Assertions check attempt
+order, absence of unnecessary connections, return codes, and (for success cases)
+exact output bytes and filenames and task confirmations. Existing FIFO checks also
+cover the newly connected workers where applicable.
+
+Executed checks:
+
+- `python3 -B tests/test_failures.py`: **18 passed**, 4.257 seconds, exit 0.
+- Clean builds of manager, worker, map, and example programs: **no warnings**
+  in the inspected build log, using the existing Makefiles and `-Wall`.
+- `git diff --check`: passed.
+- Artifacts: `/tmp/map-pending-tests-ogjrp1hl`.
+- Original nine-test regression after the implementation: **9 passed**, 3.687
+  seconds; artifacts `/tmp/map-pending-tests-pvxlyg0v`.
+
+Only map.c, the reusable integration suite, and this record changed. The manager,
+worker, protected registry utilities, arguments, and wire protocol are unchanged.
+The unused-reservation TODO is removed because its implementation and scenarios
+are complete. This validation does not claim coverage of arbitrary network
+partitions, forced send errors, partial manager replies, or every failure timing.

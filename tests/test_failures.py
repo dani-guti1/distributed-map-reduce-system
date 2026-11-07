@@ -92,6 +92,9 @@ class PendingTaskTests(unittest.TestCase):
             self.workers.append(self.start(f'worker-{index}', arguments))
             # Registration order is synchronized by acknowledgment, not a sleep.
             self.wait_for(f'worker-{index}', 'Registration confirmed')
+            if limit == 0:
+                # Ensure the registered endpoint is unreachable before map starts.
+                self.assertEqual(self.workers[-1].wait(timeout=3), 1)
         self.blocks = [(f'{index:02d}'.encode() + b'aBzX09!?_' * block_size)[:block_size]
                        for index in range(task_count)]
         if task_count > len(limits):
@@ -199,6 +202,90 @@ class PendingTaskTests(unittest.TestCase):
         self.release()
         self.verify_success(2)
         self.verify_worker_fifo()
+
+    def assert_reserved_attempts(self, expected):
+        attempts = re.findall(r'Trying unused reserved worker (\d+) for pending work', self.log())
+        self.assertEqual(attempts, list(map(str, expected)))
+
+    def test_unused_reservations_stay_unconnected_without_failure(self):
+        self.launch_job([None, None, None], task_count=1)
+        self.release()
+        self.verify_success(0)
+        self.assert_reserved_attempts([])
+        self.assertNotIn('Reserved worker 2 connected', self.log())
+        self.assertNotIn('Reserved worker 3 connected', self.log())
+
+    def test_unused_worker_recovers_only_active_worker_failure(self):
+        self.launch_job([1, None, None], task_count=1)
+        self.wait_for('map', 'Reserved worker 2 connected')
+        self.release()
+        self.verify_success(1)
+        self.verify_worker_fifo()
+        self.assert_reserved_attempts([2])
+        self.assertNotIn('Reserved worker 3 connected', self.log())
+
+    def test_unreachable_unused_worker_is_skipped_in_reservation_order(self):
+        self.launch_job([1, 0, None, None], task_count=1)
+        self.wait_for('map', 'Reserved worker 3 connected')
+        self.release()
+        self.verify_success(1)
+        self.verify_worker_fifo()
+        self.assert_reserved_attempts([2, 3])
+        self.assertIn('Reserved worker 2 is unreachable', self.log())
+        self.assertNotIn('Reserved worker 4 connected', self.log())
+
+    def test_all_unused_workers_unreachable_exit_three(self):
+        self.launch_job([1, 0, 0], task_count=1)
+        self.assertEqual(self.client.wait(timeout=8), 3, self.log())
+        self.assert_reserved_attempts([2, 3])
+        self.assertNotIn('All tasks completed', self.log())
+        self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_unreachable_reserves_leave_task_for_busy_worker(self):
+        self.launch_job([1, None, 0, 0], task_count=2)
+        self.wait_for('map', 'Reserved worker 4 is unreachable')
+        self.assertIsNone(self.client.poll())
+        self.assertNotIn('Reassigning pending task', self.log())
+        self.release()
+        self.verify_success(1)
+        self.assert_reserved_attempts([3, 4])
+        self.verify_worker_fifo()
+
+    def test_connected_idle_worker_precedes_unused_reservation(self):
+        self.launch_job([None, None, None], task_count=2)
+        self.make_available(0)
+        self.crash_worker(1)
+        self.wait_for('map', f'Reassigning pending task 2 in FIFO order to socket {self.worker_socket(0)}.')
+        self.release()
+        self.verify_success(1)
+        self.verify_worker_fifo()
+        self.assert_reserved_attempts([])
+        self.assertNotIn('Reserved worker 3 connected', self.log())
+
+    def test_replacement_failure_uses_next_unused_reservation(self):
+        self.launch_job([1, 1, None], task_count=1)
+        self.wait_for('map', 'Reserved worker 3 connected')
+        self.release()
+        self.verify_success(2)
+        self.verify_worker_fifo()
+        self.assert_reserved_attempts([2, 3])
+        self.assertEqual(self.workers[1].wait(timeout=3), 1)
+
+    def test_initial_unreachable_worker_preserves_next_input_task(self):
+        self.launch_job([0, None, None], task_count=1)
+        self.release()
+        self.verify_success(0)
+        self.assertIn('Reserved worker 1 is unreachable', self.log())
+        self.assertIn('Reserved worker 2 connected', self.log())
+        self.assertNotIn('Reserved worker 3 connected', self.log())
+        self.assert_reserved_attempts([])
+
+    def test_all_initial_connections_fail_with_status_three(self):
+        self.launch_job([0, 0], task_count=1)
+        self.assertEqual(self.client.wait(timeout=8), 3, self.log())
+        self.assert_reserved_attempts([])
+        self.assertNotIn('All tasks completed', self.log())
+        self.assertEqual(list(self.output.iterdir()), [])
 
     def test_no_failures(self):
         self.launch_job([None, None], block_size=7)
