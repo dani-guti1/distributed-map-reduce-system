@@ -13,8 +13,6 @@
 
 #include "common.h"
 #include "common_cln.h"
-#include "manager.h"
-#include "worker.h"
 
 // ********************************************************************
 // ************* COMMAND-LINE CONFIGURATION
@@ -404,8 +402,8 @@ static int connect_reserved_worker(const struct worker_endpoint *endpoint,
 // handles connection cleanup and task retries.
 static int send_task_string(int worker_socket, const char *value, const char *field_name) {
     size_t string_length = strlen(value) + 1;
-    int length_in_network_order = htonl((int) string_length);
-    if (send_all(worker_socket, &length_in_network_order, sizeof(int)) < 0) {
+    uint32_t length_in_network_order = htonl((uint32_t) string_length);
+    if (send_all(worker_socket, &length_in_network_order, sizeof(length_in_network_order)) < 0) {
         fprintf(stderr, "[MAP] Could not send %s length to socket %d: %s.\n",
                 field_name, worker_socket, strerror(errno));
         return -1;
@@ -428,21 +426,24 @@ static int send_task(int worker_socket, const struct map_task *task) {
         return -1;
     }
 
-    int block_size_in_network_order = htonl(task->block_size);
-    if (send_all(worker_socket, &block_size_in_network_order, sizeof(int)) < 0) {
+    uint32_t block_size_in_network_order = htonl((uint32_t) task->block_size);
+    if (send_all(worker_socket, &block_size_in_network_order,
+                 sizeof(block_size_in_network_order)) < 0) {
         perror("[MAP] Could not send task block size");
         return -1;
     }
 
     // The worker needs the block index within this file, not the global task index.
-    int block_index_in_network_order = htonl(task->block_index);
-    if (send_all(worker_socket, &block_index_in_network_order, sizeof(int)) < 0) {
+    uint32_t block_index_in_network_order = htonl((uint32_t) task->block_index);
+    if (send_all(worker_socket, &block_index_in_network_order,
+                 sizeof(block_index_in_network_order)) < 0) {
         perror("[MAP] Could not send task block index");
         return -1;
     }
 
-    int argument_count_in_network_order = htonl(task->argument_count);
-    if (send_all(worker_socket, &argument_count_in_network_order, sizeof(int)) < 0) {
+    uint32_t argument_count_in_network_order = htonl((uint32_t) task->argument_count);
+    if (send_all(worker_socket, &argument_count_in_network_order,
+                 sizeof(argument_count_in_network_order)) < 0) {
         perror("[MAP] Could not send task argument count");
         return -1;
     }

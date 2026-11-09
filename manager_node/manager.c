@@ -92,7 +92,7 @@ static void handle_worker_registration(int worker_socket,
 // Addresses are already in network byte order. INADDR_NONE is the existing
 // protocol's failure marker; the client expects an IP before each port.
 static int send_reserved_worker_addresses(int client_socket,
-                                         srv_addr_arr *worker_registry,
+                                         const srv_addr_arr *worker_registry,
                                          int worker_count,
                                          const int *reserved_worker_ids) {
     const unsigned int unavailable_address = INADDR_NONE;

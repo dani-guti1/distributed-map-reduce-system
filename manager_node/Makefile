@@ -1,5 +1,5 @@
 VPATH  = ../common
-CFLAGS=-Wall -g -Iutil -I../common
+CFLAGS=-Wall -g -std=gnu17 -Iutil -I../common
 
 all: manager
 

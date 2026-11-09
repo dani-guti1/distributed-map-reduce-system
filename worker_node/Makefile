@@ -1,6 +1,6 @@
 VPATH  = ../common
 vpath %.h ../manager_node
-CFLAGS=-Wall -g -I../common -I../manager_node
+CFLAGS=-Wall -g -std=gnu17 -I../common -I../manager_node
 
 all: worker
 

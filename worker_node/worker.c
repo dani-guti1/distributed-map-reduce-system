@@ -7,11 +7,9 @@
 #include <sys/uio.h>
 #include "common_srv.h"
 #include "worker.h"
-#include "manager.h"
 #include "common.h"
 #include "common_cln.h"
 #include <sys/wait.h>
-#include <libgen.h>
 #include <string.h>
 #include <sys/sendfile.h>
 #include <errno.h>
@@ -62,7 +60,7 @@ static int receive_task_integer(int client_socket, int *value, const char *field
         return -1;
     }
 
-    *value = ntohl(*value);
+    *value = (int) ntohl((uint32_t) *value);
     return 0;
 }
 
@@ -257,7 +255,7 @@ static int stream_task_block(const struct task_request *task, int pipe_write_des
         if (bytes_sent == 0) {
             break;
         }
-        bytes_remaining -= bytes_sent;
+        bytes_remaining -= (int) bytes_sent;
     }
 
     close(input_descriptor);
@@ -339,7 +337,7 @@ static int execute_task(const struct task_request *task, int listening_socket,
     // This assumes at most 100,000 blocks per input file (indices 0..99,999).
     // The limit is not enforced here; larger indices can truncate the output path.
     // Suffix budget: '/', '-', five block digits, and the terminating NUL.
-    int output_path_length = strlen(task->output_directory) + strlen(input_basename) + 8;
+    size_t output_path_length = strlen(task->output_directory) + strlen(input_basename) + 8;
     char output_path[output_path_length];
     snprintf(output_path, output_path_length, "%s/%s-%05d",
              task->output_directory, input_basename, task->block_index);
