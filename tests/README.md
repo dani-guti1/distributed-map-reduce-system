@@ -206,3 +206,25 @@ Executed checks:
 - After the fix: **18 passed**, 3.950 seconds, exit 0.
 - Clean builds of all four modules: **no warnings** in build.log.
 - Artifacts: `/tmp/map-pending-tests-r4zpkkcr`.
+
+
+## Refactoring increment 1: map job state — 2026-11-09
+
+Structural refactoring of `client_node/map.c` only; no behavior, protocol, CLI,
+or runtime message changed. The scheduler state that `main` previously passed
+around as loose variables (worker records and their count, active worker count,
+both FIFOs, total/unassigned/completed task counters) is now grouped in
+`struct map_job`, declared in a new JOB STATE section together with the queue
+and worker record types it contains. Storage is still main's stack arrays sized
+to the reservation. Scheduler functions now take `struct map_job *`:
+`dispatch_available_workers` went from 9 parameters to 3,
+`connect_next_reserved_worker` from 4 to 1, and `select_next_task`,
+`enqueue_available_worker`, `disconnect_worker` and `wait_for_worker_responses`
+read the counters and records from the job.
+
+Executed checks:
+
+- `make -C client_node`: clean build, **no warnings** with `-Wall`.
+- `python3 -B tests/test_failures.py`: **18 passed**, 3.995 seconds, exit 0;
+  no warnings in build.log. Artifacts: `/tmp/map-pending-tests-dz28elmk`.
+- `git diff --check`: passed.
