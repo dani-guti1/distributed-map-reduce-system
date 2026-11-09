@@ -1,5 +1,6 @@
 VPATH  = ../common
-CFLAGS=-Wall -g -fPIC -I../common
+vpath %.h ../manager_node ../worker_node
+CFLAGS=-Wall -g -fPIC -I../common -I../manager_node -I../worker_node
 
 all: map
 

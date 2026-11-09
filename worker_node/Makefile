@@ -1,5 +1,6 @@
 VPATH  = ../common
-CFLAGS=-Wall -g -I../common
+vpath %.h ../manager_node
+CFLAGS=-Wall -g -I../common -I../manager_node
 
 all: worker
 
