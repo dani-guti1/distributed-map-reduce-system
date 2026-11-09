@@ -22,7 +22,12 @@ class PendingTaskTests(unittest.TestCase):
         print(f'Artifacts: {cls.artifacts}', flush=True)
         cls.build = cls.artifacts / 'build'
         cls.build.mkdir()
-        # Copy sources, dereferencing shared links; never reuse existing binaries.
+        # Copy sources; never reuse existing binaries. Node Makefiles find shared
+        # sources through VPATH = ../common, so common/ must sit beside them.
+        shutil.copytree(ROOT / 'common', cls.build / 'common',
+                        ignore=lambda directory, names: [
+                            name for name in names
+                            if not name.endswith(('.c', '.h'))])
         with (cls.artifacts / 'build.log').open('w') as log:
             for module in ('manager_node', 'worker_node', 'client_node', 'programas'):
                 destination = cls.build / module

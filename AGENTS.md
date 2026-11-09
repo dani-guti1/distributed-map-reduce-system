@@ -15,7 +15,7 @@ make -C client_node
 make -C programas
 ```
 
-These build `manager`, `worker`, `map`, and the example C programs in their respective directories. Run `make -C <directory> clean` to remove that module's build products. There is no root Makefile.
+These build `manager`, `worker`, `map`, and the example C programs in their respective directories. Run `make -C <directory> clean` to remove that module's build products. The root `Makefile` builds (`make`) or cleans (`make clean`) `manager_node`, `worker_node`, and `client_node`; it does not include `programas`, which must still be built with `make -C programas`.
 
 For a local smoke test, run each process in a separate terminal, keeping the repository root as the working directory:
 

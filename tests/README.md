@@ -11,9 +11,10 @@ python3 -B tests/test_failures.py
 Requires Python 3 (standard library only), GCC/cc, GNU Make, GNU coreutils
 `stdbuf`, and local TCP sockets. No existing node processes are required.
 
-The suite copies C sources, headers (dereferencing shared links), and Makefiles
-into a fresh `/tmp/map-pending-tests-*` directory and runs `make clean` and
-`make all` for manager_node, worker_node, client_node, and programas there.
+The suite copies `common/` sources and headers, plus the C sources, headers, and
+Makefiles of each module, into a fresh `/tmp/map-pending-tests-*` directory and
+runs `make clean` and `make all` for manager_node, worker_node, client_node, and
+programas there. The node Makefiles locate `common/` through `VPATH = ../common`.
 Existing repository binaries are neither reused nor modified. Logs, generated
 input, output, and binaries remain under that temporary directory for inspection.
 The suite prints its artifact path. These artifacts may later be removed by the
@@ -188,3 +189,20 @@ worker, protected registry utilities, arguments, and wire protocol are unchanged
 The unused-reservation TODO is removed because its implementation and scenarios
 are complete. This validation does not claim coverage of arbitrary network
 partitions, forced send errors, partial manager replies, or every failure timing.
+
+
+## Shared sources in the test build — 2026-11-09
+
+After the node Makefiles switched from symlinked shared files to
+`VPATH = ../common`, `setUpClass` no longer built: it copied only the module
+directories, so `make -C build/manager_node all` failed and 0 tests ran.
+`setUpClass` now also copies the `.c`/`.h` files of `common/` to `build/common`.
+Only the test setup and this record changed.
+
+Executed checks:
+
+- Before the fix: `python3 -B tests/test_failures.py` errored in `setUpClass`
+  (manager_node build, exit status 2); 0 tests ran.
+- After the fix: **18 passed**, 3.950 seconds, exit 0.
+- Clean builds of all four modules: **no warnings** in build.log.
+- Artifacts: `/tmp/map-pending-tests-r4zpkkcr`.
