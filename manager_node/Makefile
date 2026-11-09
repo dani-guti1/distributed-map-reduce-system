@@ -1,4 +1,5 @@
-CFLAGS=-Wall -g -Iutil
+VPATH  = ../common
+CFLAGS=-Wall -g -Iutil -I../common
 
 all: manager
 

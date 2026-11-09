@@ -1,4 +1,5 @@
-CFLAGS=-Wall -g -fPIC
+VPATH  = ../common
+CFLAGS=-Wall -g -fPIC -I../common
 
 all: map
 

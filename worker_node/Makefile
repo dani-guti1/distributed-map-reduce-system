@@ -1,4 +1,5 @@
-CFLAGS=-Wall -g
+VPATH  = ../common
+CFLAGS=-Wall -g -I../common
 
 all: worker
 
