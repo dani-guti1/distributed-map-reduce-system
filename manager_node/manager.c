@@ -24,8 +24,9 @@ typedef struct connection_context {
 
 // ********************************************************************
 // ************* WORKER REGISTRATION
-// The caller has consumed W (worker identification) and retains ownership of
-// the socket and registry. K acknowledges that the worker has been registered.
+// The caller has consumed the registration request byte and retains ownership
+// of the socket and registry. The confirmation byte is sent only after the
+// worker has been added to the registry.
 static void handle_worker_registration(int worker_socket,
                                        unsigned int worker_ip_in_network_order,
                                        srv_addr_arr *worker_registry) {
@@ -74,7 +75,7 @@ static void handle_worker_registration(int worker_socket,
 
     // Registration precedes confirmation. If sending fails, the entry remains:
     // the supplied registry API has no operation to remove a registered worker.
-    const char registration_confirmation = 'K';
+    const char registration_confirmation = MANAGER_REGISTRATION_CONFIRMED;
     if (send_all(worker_socket, &registration_confirmation,
                  sizeof(registration_confirmation)) < 0) {
         perror("[MANAGER] Failed to send worker registration confirmation");
@@ -89,13 +90,22 @@ static void handle_worker_registration(int worker_socket,
 
 // ********************************************************************
 // ************* RESERVED WORKER ADDRESSES
-// Addresses are already in network byte order. INADDR_NONE is the existing
-// protocol's failure marker; the client expects an IP before each port.
+
+// Deny or abort a reservation. The map client stops reading at this marker,
+// which takes the place of a worker IP; no port follows it.
+static void send_reservation_denial(int client_socket) {
+    const unsigned int denial_marker = MANAGER_RESERVATION_DENIED;
+    if (send_all(client_socket, &denial_marker, sizeof(denial_marker)) < 0) {
+        perror("[MANAGER] Failed to send reservation denial");
+    }
+}
+
+// Addresses are already in network byte order, as the registry stores them.
+// The client expects an IP before each port.
 static int send_reserved_worker_addresses(int client_socket,
                                          const srv_addr_arr *worker_registry,
                                          int worker_count,
                                          const int *reserved_worker_ids) {
-    const unsigned int unavailable_address = INADDR_NONE;
     for (int index = 0; index < worker_count; index++) {
         unsigned int worker_ip_in_network_order;
         unsigned short worker_port_in_network_order;
@@ -105,12 +115,8 @@ static int send_reserved_worker_addresses(int client_socket,
                              &worker_port_in_network_order) < 0) {
             fprintf(stderr, "[MANAGER] Cannot read address for worker %d (client socket %d).\n",
                     worker_id, client_socket);
-            if (send_all(client_socket, &unavailable_address,
-                         sizeof(unavailable_address)) < 0) {
-                perror("[MANAGER] Failed to send unavailable worker address");
-                return -1;
-            }
-            // INADDR_NONE ends the reply; the caller releases the entire reservation.
+            // The denial ends the reply; the caller releases the entire reservation.
+            send_reservation_denial(client_socket);
             return -1;
         }
 
@@ -180,7 +186,7 @@ static void release_reserved_workers(int client_socket,
 
 // ********************************************************************
 // ************* WORKER RESERVATION LIFECYCLE
-// The caller has consumed M (Master) and owns the connection. Unlike registration,
+// The caller has consumed the reservation request byte and owns the connection. Unlike registration,
 // a successful reservation remains associated with this connection until job end.
 static void handle_worker_reservation(int client_socket, srv_addr_arr *worker_registry) {
     // The reservation count is a 32-bit field in network byte order.
@@ -202,10 +208,7 @@ static void handle_worker_reservation(int client_socket, srv_addr_arr *worker_re
         fprintf(stderr, "[MANAGER] Reservation rejected for client socket %d: worker count %u is outside 1..%u.\n",
                 client_socket, (unsigned int) decoded_worker_count,
                 (unsigned int) maximum_worker_count);
-        const unsigned int unavailable_address = INADDR_NONE;
-        if (send_all(client_socket, &unavailable_address, sizeof(unavailable_address)) < 0) {
-            perror("[MANAGER] Failed to send invalid worker count rejection");
-        }
+        send_reservation_denial(client_socket);
         return;
     }
     int requested_worker_count = (int) decoded_worker_count;
@@ -216,11 +219,7 @@ static void handle_worker_reservation(int client_socket, srv_addr_arr *worker_re
     if (srv_addr_arr_alloc(worker_registry, requested_worker_count, reserved_worker_ids) < 0) {
         printf("[MANAGER] Reservation denied for client socket %d: cannot reserve %d workers.\n",
                client_socket, requested_worker_count);
-        const unsigned int unavailable_address = INADDR_NONE;
-        if (send_all(client_socket, &unavailable_address,
-                     sizeof(unavailable_address)) < 0) {
-            perror("[MANAGER] Failed to send reservation denial");
-        }
+        send_reservation_denial(client_socket);
         return;
     }
     printf("[MANAGER] Reserved %d workers for client socket %d.\n",
@@ -262,12 +261,12 @@ static void *handle_client_connection(void *argument) {
     printf("[MANAGER] Request identifier received: %c.\n", request_type);
 
     switch (request_type) {
-        case 'W': // for Worker
+        case MANAGER_REQUEST_WORKER_REGISTRATION:
             handle_worker_registration(connection->client_socket,
                                        connection->client_address.sin_addr.s_addr,
                                        connection->worker_registry);
             break;
-        case 'M': // for Master
+        case MANAGER_REQUEST_WORKER_RESERVATION:
             handle_worker_reservation(connection->client_socket,
                                       connection->worker_registry);
             break;
@@ -280,7 +279,7 @@ static void *handle_client_connection(void *argument) {
     // Both service helpers borrow the connection; the handler owns its cleanup.
     close(connection->client_socket);
     free(connection);
-    if (request_type == 'W') {
+    if (request_type == MANAGER_REQUEST_WORKER_REGISTRATION) {
         printf("[MANAGER] Worker registration connection closed.\n");
     } else {
         printf("[MANAGER] Client request connection closed.\n");

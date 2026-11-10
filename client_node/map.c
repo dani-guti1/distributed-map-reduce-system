@@ -13,6 +13,8 @@
 
 #include "common.h"
 #include "common_cln.h"
+#include "manager.h"
+#include "worker.h"
 
 // ********************************************************************
 // ************* COMMAND-LINE CONFIGURATION
@@ -311,8 +313,8 @@ static int request_worker_reservation(const struct map_config *config) {
     printf("[MAP] Requesting %d workers from manager %s:%s.\n",
            config->worker_count, config->manager_host, config->manager_port);
 
-    // The manager expects 'M' followed by a 32-bit count in network byte order.
-    char reservation_identifier = 'M';
+    // The request byte is followed by a 32-bit count in network byte order.
+    char reservation_identifier = MANAGER_REQUEST_WORKER_RESERVATION;
     if (send_all(manager_socket, &reservation_identifier, sizeof(reservation_identifier)) < 0) {
         perror("[MAP] Could not send worker reservation identifier");
         close(manager_socket);
@@ -351,8 +353,8 @@ static int receive_worker_endpoint(int manager_socket, struct worker_endpoint *e
         return -1;
     }
 
-    // A denial consists only of INADDR_NONE; no port follows this marker.
-    if (endpoint->address_in_network_order == INADDR_NONE) {
+    // A denial consists only of this marker; no port follows it.
+    if (endpoint->address_in_network_order == MANAGER_RESERVATION_DENIED) {
         fprintf(stderr, "[MAP] Manager denied the worker reservation.\n");
         return -1;
     }
@@ -808,7 +810,7 @@ static int handle_worker_response(struct map_job *job, int worker_index) {
     }
 
     // Only a busy worker may confirm its current assignment.
-    if (response != 'K' || worker->state != WORKER_BUSY) {
+    if (response != WORKER_TASK_COMPLETED || worker->state != WORKER_BUSY) {
         fprintf(stderr, "[MAP] Unexpected worker response on socket %d.\n", worker->socket);
         return -1;
     }

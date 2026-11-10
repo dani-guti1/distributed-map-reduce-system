@@ -7,6 +7,7 @@
 #include <sys/uio.h>
 #include "common_srv.h"
 #include "worker.h"
+#include "manager.h"
 #include "common.h"
 #include "common_cln.h"
 #include <sys/wait.h>
@@ -436,7 +437,7 @@ static void connection_handler(int listening_socket, int client_socket,
         }
 
         // Acknowledge only after both input transfer and task execution succeeded.
-        char acknowledgment = 'K';
+        char acknowledgment = WORKER_TASK_COMPLETED;
         if (send_all(client_socket, &acknowledgment, sizeof(acknowledgment)) < 0) {
             perror("[WORKER] Could not send task acknowledgment");
         } else {
@@ -506,18 +507,18 @@ static void simulate_failure_before_accept(int requests_until_failure) {
 
 // Owns and closes the registration socket on every path after connecting.
 // The task port is already in network byte order; send it without conversion.
-// Return 0 only for the manager's K confirmation, or -1 on registration failure.
+// Return 0 only for the manager's confirmation byte, or -1 on registration failure.
 static int register_with_manager(const char *manager_host, const char *manager_port,
                                  unsigned short worker_port_network_order) {
     int manager_socket;
-    char worker_identifier = 'W';
+    char worker_identifier = MANAGER_REQUEST_WORKER_REGISTRATION;
     char registration_reply;
 
     if ((manager_socket = create_socket_cln_by_name(manager_host, manager_port)) < 0) {
         return -1;
     }
 
-    // The registration protocol sends 'W', then the task port in network byte order.
+    // Registration sends the request byte, then the task port in network byte order.
     if (send_all(manager_socket, &worker_identifier, sizeof(worker_identifier)) < 0) {
         perror("[WORKER] Could not send worker registration identifier");
         close(manager_socket);
@@ -541,14 +542,15 @@ static int register_with_manager(const char *manager_host, const char *manager_p
         close(manager_socket);
         return -1;
     }
-    if (registration_reply == 'K') {
+    if (registration_reply == MANAGER_REGISTRATION_CONFIRMED) {
         close(manager_socket);
         printf("[WORKER] Registration confirmed; manager connection closed.\n");
     } else {
         // A protocol mismatch does not set errno; hex also identifies nonprintable bytes.
         fprintf(stderr, "[WORKER] Unexpected manager registration reply: "
-                "received byte 0x%02X; expected 'K'.\n",
-                (unsigned int) (unsigned char) registration_reply);
+                "received byte 0x%02X; expected '%c'.\n",
+                (unsigned int) (unsigned char) registration_reply,
+                MANAGER_REGISTRATION_CONFIRMED);
         close(manager_socket);
         return -1;
     }
