@@ -355,3 +355,50 @@ Executed checks:
 - `git diff --check`: passed.
 
 This resolves the Makefile limitation noted at the end of increment 3.
+
+
+## Refactoring increment 4: worker structure — 2026-11-10
+
+Structural refactoring of `worker_node/worker.c` only. Protocol, arguments,
+failure timing and exit statuses are unchanged; two log messages changed.
+
+- Failure simulation: the countdown and its original value, previously two
+  loose ints threaded through main and the connection handler, are now
+  `struct failure_simulation` (`requests_until_failure`,
+  `configured_failure_request`, renamed from `failure_request_number`). Its
+  three functions live in one FAILURE SIMULATION section instead of two.
+  `simulate_failure_before_task` receives the input file and block index for
+  its diagnostics, so the section does not depend on the task type.
+- Sections follow the worker's lifecycle: failure simulation, manager
+  registration, task reception, task execution, client connection handling,
+  main. Every function is still defined before use, without prototypes.
+- `main` declares each variable where it is first used and reads as a flow.
+  The accept loop moved to `serve_clients`, which returns only if `accept`
+  fails, removing the nonstandard inline banners and the unreachable code
+  after `while (1)`. `connection_handler` is now `handle_client_connection`.
+- `simulate_failure_before_accept` is called once after registration instead
+  of on every loop iteration. Equivalent: the countdown only decreases in
+  `simulate_failure_before_task`, which exits when it reaches 0.
+- Includes grouped as system headers, then project headers, as in map.c.
+  `register_with_manager`'s parameter is now `task_port_in_network_order`.
+- Log changes (no test asserts them): `Task listener created; assigned port
+  (network byte order)=N.` → `Task listener created on port N.` and
+  `Client connected: address=A; port (network byte order)=N.` →
+  `Client connected from A:N.`, both converting with `ntohs`.
+
+Executed checks:
+
+- `make` from the root: clean build, **no warnings** with `-Wall`.
+- `python3 -B tests/test_failures.py`: **18 passed**, 3.837 seconds, exit 0;
+  no build warnings. Artifacts: `/tmp/map-pending-tests-rju67vid`.
+- Manual run with a manager, a worker with argument 0, one with argument 1
+  and one without, and map requesting 3 workers with 8-byte blocks on
+  `entrada/abecedario.txt` and `programas/swap_case.py`:
+  - Worker 0 registered, logged the simulated failure before accept, exit 1;
+    map reported reserved worker 1 unreachable.
+  - Worker 1 received task 1 and logged the simulated failure on request 1
+    with prior requests=0, exit 1; map queued task 1 and reassigned it.
+  - Map exit 0, output identical to the case-swapped input.
+  - The listener port the worker printed (46107) matched the endpoint the
+    map received from the manager, confirming the host-order conversion.
+- `git diff --check`: passed.

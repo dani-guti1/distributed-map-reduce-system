@@ -1,21 +1,162 @@
-#include <netinet/in.h>
 #include <arpa/inet.h>
-#include <stdio.h>
-#include <unistd.h>
-#include <stdlib.h>
+#include <errno.h>
 #include <fcntl.h>
-#include <sys/uio.h>
-#include "common_srv.h"
-#include "worker.h"
-#include "manager.h"
-#include "common.h"
-#include "common_cln.h"
-#include <sys/wait.h>
+#include <limits.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/sendfile.h>
-#include <errno.h>
-#include <limits.h>
-#include <signal.h>
+#include <sys/uio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "common.h"
+#include "common_cln.h"
+#include "common_srv.h"
+#include "manager.h"
+#include "worker.h"
+
+// ********************************************************************
+// ************* FAILURE SIMULATION
+
+// Optional crash used to test the map client's recovery. The countdown lives in
+// main so it continues across successive client connections.
+struct failure_simulation {
+    // -1 disables the simulation; 0 fails before accepting any client;
+    // N > 0 fails on receiving the Nth complete task, before executing it.
+    int requests_until_failure;
+    // The original N, kept only to report which request triggered the failure.
+    int configured_failure_request;
+};
+
+// A missing argument disables simulation (-1). An explicit value must fit in
+// a nonnegative int. Return -1 on invalid input, before any network setup.
+static int configure_failure_simulation(const char *argument,
+                                        struct failure_simulation *simulation) {
+    simulation->requests_until_failure = -1;
+    if (argument != NULL) {
+        char *parse_end;
+        errno = 0;
+        long request_limit = strtol(argument, &parse_end, 10);
+        if (errno == ERANGE || parse_end == argument || *parse_end != '\0' ||
+            request_limit < 0 || request_limit > INT_MAX) {
+            fprintf(stderr, "[WORKER] requests_until_failure must be an integer between 0 and %d.\n",
+                    INT_MAX);
+            return -1;
+        }
+        simulation->requests_until_failure = (int) request_limit;
+    }
+    simulation->configured_failure_request = simulation->requests_until_failure;
+
+    if (simulation->requests_until_failure < 0) {
+        printf("[WORKER] Failure simulation disabled.\n");
+    } else if (simulation->requests_until_failure == 0) {
+        printf("[WORKER] Failure scheduled after registration and before accepting a client.\n");
+    } else {
+        printf("[WORKER] Failure scheduled upon complete reception of request %d, before execution.\n",
+               simulation->requests_until_failure);
+    }
+    return 0;
+}
+
+// Called once, after registration and before the first accept. Exiting here
+// leaves the manager with a registered but unreachable worker, which is how the
+// map client's connection-failure handling is tested.
+static void simulate_failure_before_accept(const struct failure_simulation *simulation) {
+    if (simulation->requests_until_failure == 0) {
+        printf("[WORKER] Simulated failure before accept: registration completed; "
+               "no client accepted; no task received or executed; exit status=1.\n");
+        exit(1);
+    }
+}
+
+// Called only for a complete request, before creating output or executing it.
+// This is the only place where the countdown advances, and it terminates the
+// worker when the configured request is reached.
+// The input file and block index only identify the request in diagnostics.
+static void simulate_failure_before_task(struct failure_simulation *simulation,
+                                         const char *input_file, int block_index) {
+    // Disabled (-1) or already handled before accept (0).
+    if (simulation->requests_until_failure <= 0) {
+        return;
+    }
+
+    simulation->requests_until_failure--;
+    if (simulation->requests_until_failure == 0) {
+        printf("[WORKER] Simulated failure before executing request %d: "
+               "input=%s; block=%d; prior requests=%d; exit status=1.\n",
+               simulation->configured_failure_request, input_file, block_index,
+               simulation->configured_failure_request - 1);
+        exit(1);
+    }
+
+    printf("[WORKER] Complete request accepted for execution: input=%s; block=%d; "
+           "requests until simulated failure=%d.\n",
+           input_file, block_index, simulation->requests_until_failure);
+}
+
+// ************* END OF FAILURE SIMULATION
+// ********************************************************************
+
+// ********************************************************************
+// ************* MANAGER REGISTRATION
+
+// Owns and closes the registration socket on every path after connecting.
+// The task port is already in network byte order; send it without conversion.
+// Return 0 only for the manager's confirmation byte, or -1 on registration failure.
+static int register_with_manager(const char *manager_host, const char *manager_port,
+                                 unsigned short task_port_in_network_order) {
+    int manager_socket;
+    char worker_identifier = MANAGER_REQUEST_WORKER_REGISTRATION;
+    char registration_reply;
+
+    if ((manager_socket = create_socket_cln_by_name(manager_host, manager_port)) < 0) {
+        return -1;
+    }
+
+    // Registration sends the request byte, then the task port in network byte order.
+    if (send_all(manager_socket, &worker_identifier, sizeof(worker_identifier)) < 0) {
+        perror("[WORKER] Could not send worker registration identifier");
+        close(manager_socket);
+        return -1;
+    }
+    if (send_all(manager_socket, &task_port_in_network_order,
+                 sizeof(task_port_in_network_order)) < 0) {
+        perror("[WORKER] Could not send worker task port");
+        close(manager_socket);
+        return -1;
+    }
+
+    ssize_t received_bytes = receive_all(manager_socket, &registration_reply,
+                                        sizeof(registration_reply));
+    if (received_bytes != sizeof(registration_reply)) {
+        if (received_bytes < 0) {
+            perror("[WORKER] Could not receive manager registration reply");
+        } else {
+            fprintf(stderr, "[WORKER] Manager disconnected before confirming registration.\n");
+        }
+        close(manager_socket);
+        return -1;
+    }
+    if (registration_reply == MANAGER_REGISTRATION_CONFIRMED) {
+        close(manager_socket);
+        printf("[WORKER] Registration confirmed; manager connection closed.\n");
+    } else {
+        // A protocol mismatch does not set errno; hex also identifies nonprintable bytes.
+        fprintf(stderr, "[WORKER] Unexpected manager registration reply: "
+                "received byte 0x%02X; expected '%c'.\n",
+                (unsigned int) (unsigned char) registration_reply,
+                MANAGER_REGISTRATION_CONFIRMED);
+        close(manager_socket);
+        return -1;
+    }
+    return 0;
+}
+
+// ************* END OF MANAGER REGISTRATION
+// ********************************************************************
 
 // ********************************************************************
 // ************* TASK RECEPTION
@@ -381,44 +522,13 @@ static int execute_task(const struct task_request *task, int listening_socket,
 // ********************************************************************
 
 // ********************************************************************
-// ************* FAILURE SIMULATION AFTER TASK RECEPTION
-
-// Called only for a complete request, before creating output or executing it.
-// The counter belongs to main so reconnecting clients do not reset the limit.
-// This function intentionally terminates the worker when the limit is reached.
-// This is the single function that keeps track of the number of tasks to failure.
-static void simulate_failure_before_task(const struct task_request *task,
-                                        int *requests_until_failure,
-                                        int failure_request_number) {
-    // -1 disables simulation; 0 is handled before accept in main.
-    if (*requests_until_failure <= 0) {
-        return;
-    }
-
-    (*requests_until_failure)--;
-    if (*requests_until_failure == 0) {
-        printf("[WORKER] Simulated failure before executing request %d: "
-               "input=%s; block=%d; prior requests=%d; exit status=1.\n",
-               failure_request_number, task->input_file, task->block_index,
-               failure_request_number - 1);
-        exit(1);
-    }
-
-    printf("[WORKER] Complete request accepted for execution: input=%s; block=%d; "
-           "requests until simulated failure=%d.\n",
-           task->input_file, task->block_index, *requests_until_failure);
-}
-
-// ************* END OF FAILURE SIMULATION AFTER TASK RECEPTION
-// ********************************************************************
-
-// ********************************************************************
 // ************* CLIENT CONNECTION HANDLING
 
-// Borrows the listener, owns the accepted socket and shares the failure counter.
-// The counter advances only for complete tasks.
-static void connection_handler(int listening_socket, int client_socket,
-                               int *requests_until_failure, int failure_request_number) {
+// Serve every task a client sends on one connection, until it disconnects or a
+// task fails. Borrows the listener (closed only in task children) and the
+// failure simulation; owns and closes the accepted client socket.
+static void handle_client_connection(int listening_socket, int client_socket,
+                                     struct failure_simulation *simulation) {
     while (1) {
         struct task_request task = {0};
         printf("[WORKER] Waiting for a task from the connected client.\n");
@@ -427,12 +537,12 @@ static void connection_handler(int listening_socket, int client_socket,
             break;
         }
 
-        // checks if failure must be simulated and updates the number for it
-        simulate_failure_before_task(&task, requests_until_failure, failure_request_number);
+        // The countdown advances only for complete tasks.
+        simulate_failure_before_task(simulation, task.input_file, task.block_index);
 
         if (execute_task(&task, listening_socket, client_socket) < 0) {
             free_task_request(&task);
-            // Closing without K lets the client detect the uncompleted task.
+            // Closing without the completion byte lets the client detect the failure.
             break;
         }
 
@@ -449,116 +559,36 @@ static void connection_handler(int listening_socket, int client_socket,
         free_task_request(&task);
     }
 
-    // The handler owns the accepted client socket.
     close(client_socket);
     printf("[WORKER] Client connection closed.\n");
+}
+
+// Accept clients one at a time: a worker serves a single map client at once.
+// Returns only if accept fails; the caller still owns the listener.
+static void serve_clients(int listening_socket, struct failure_simulation *simulation) {
+    while (1) {
+        struct sockaddr_in client_address;
+        // accept() writes the address length, so reset it for every connection.
+        socklen_t client_address_size = sizeof(client_address);
+        int client_socket = accept_connection(listening_socket,
+                                              (struct sockaddr *) &client_address,
+                                              &client_address_size);
+        if (client_socket < 0) {
+            perror("[WORKER] Could not accept client connection");
+            return;
+        }
+        printf("[WORKER] Client connected from %s:%u.\n",
+               inet_ntoa(client_address.sin_addr),
+               (unsigned int) ntohs(client_address.sin_port));
+        handle_client_connection(listening_socket, client_socket, simulation);
+    }
 }
 
 // ************* END OF CLIENT CONNECTION HANDLING
 // ********************************************************************
 
-
 // ********************************************************************
-// ************* FAILURE SIMULATION CONFIGURATION
-
-// A missing argument disables simulation (-1). An explicit value must fit in
-// a nonnegative int. Return -1 on invalid input, before any network setup.
-static int configure_failure_simulation(const char *argument, int *requests_until_failure) {
-    *requests_until_failure = -1;
-    if (argument != NULL) {
-        char *parse_end;
-        errno = 0;
-        long request_limit = strtol(argument, &parse_end, 10);
-        if (errno == ERANGE || parse_end == argument || *parse_end != '\0' ||
-            request_limit < 0 || request_limit > INT_MAX) {
-            fprintf(stderr, "[WORKER] requests_until_failure must be an integer between 0 and %d.\n",
-                    INT_MAX);
-            return -1;
-        }
-        *requests_until_failure = (int) request_limit;
-    }
-
-    if (*requests_until_failure < 0) {
-        printf("[WORKER] Failure simulation disabled.\n");
-    } else if (*requests_until_failure == 0) {
-        printf("[WORKER] Failure scheduled after registration and before accepting a client.\n");
-    } else {
-        printf("[WORKER] Failure scheduled upon complete reception of request %d, before execution.\n",
-               *requests_until_failure);
-    }
-    return 0;
-}
-
-// Called after registration, before accept. Exiting here intentionally leaves
-// the manager with an unavailable worker, as required by the zero-limit scenario.
-static void simulate_failure_before_accept(int requests_until_failure) {
-    if (requests_until_failure == 0) {
-        printf("[WORKER] Simulated failure before accept: registration completed; "
-               "no client accepted; no task received or executed; exit status=1.\n");
-        exit(1);
-    }
-}
-
-// ************* END OF FAILURE SIMULATION CONFIGURATION
-// ********************************************************************
-
-// ********************************************************************
-// ************* MANAGER REGISTRATION
-
-// Owns and closes the registration socket on every path after connecting.
-// The task port is already in network byte order; send it without conversion.
-// Return 0 only for the manager's confirmation byte, or -1 on registration failure.
-static int register_with_manager(const char *manager_host, const char *manager_port,
-                                 unsigned short worker_port_network_order) {
-    int manager_socket;
-    char worker_identifier = MANAGER_REQUEST_WORKER_REGISTRATION;
-    char registration_reply;
-
-    if ((manager_socket = create_socket_cln_by_name(manager_host, manager_port)) < 0) {
-        return -1;
-    }
-
-    // Registration sends the request byte, then the task port in network byte order.
-    if (send_all(manager_socket, &worker_identifier, sizeof(worker_identifier)) < 0) {
-        perror("[WORKER] Could not send worker registration identifier");
-        close(manager_socket);
-        return -1;
-    }
-    if (send_all(manager_socket, &worker_port_network_order,
-                 sizeof(worker_port_network_order)) < 0) {
-        perror("[WORKER] Could not send worker task port");
-        close(manager_socket);
-        return -1;
-    }
-
-    ssize_t received_bytes = receive_all(manager_socket, &registration_reply,
-                                        sizeof(registration_reply));
-    if (received_bytes != sizeof(registration_reply)) {
-        if (received_bytes < 0) {
-            perror("[WORKER] Could not receive manager registration reply");
-        } else {
-            fprintf(stderr, "[WORKER] Manager disconnected before confirming registration.\n");
-        }
-        close(manager_socket);
-        return -1;
-    }
-    if (registration_reply == MANAGER_REGISTRATION_CONFIRMED) {
-        close(manager_socket);
-        printf("[WORKER] Registration confirmed; manager connection closed.\n");
-    } else {
-        // A protocol mismatch does not set errno; hex also identifies nonprintable bytes.
-        fprintf(stderr, "[WORKER] Unexpected manager registration reply: "
-                "received byte 0x%02X; expected '%c'.\n",
-                (unsigned int) (unsigned char) registration_reply,
-                MANAGER_REGISTRATION_CONFIRMED);
-        close(manager_socket);
-        return -1;
-    }
-    return 0;
-}
-
-// ************* END OF MANAGER REGISTRATION
-// ********************************************************************
+// ************* MAIN EXECUTION FLOW
 
 int main(int argc, char *argv[]) {
     if (argc != 3 && argc != 4) {
@@ -566,60 +596,36 @@ int main(int argc, char *argv[]) {
                 "[requests_until_failure]\n", argv[0]);
         return 1;
     }
-
     if (parse_port(argv[2], NULL) < 0) {
         fprintf(stderr, "[WORKER] Manager port must be decimal digits in the range 0..65535.\n");
         return 1;
     }
-
-    // Keep the countdown in main so it survives successive client connections.
-    int requests_until_failure;
-    if (configure_failure_simulation(argc == 4 ? argv[3] : NULL,
-                                     &requests_until_failure) < 0) {
+    struct failure_simulation simulation;
+    if (configure_failure_simulation(argc == 4 ? argv[3] : NULL, &simulation) < 0) {
         return 1;
     }
-    // Preserve the original limit for diagnostics as the countdown decreases.
-    int failure_request_number = requests_until_failure;
 
-    int listening_socket, client_socket;
-    socklen_t client_address_size;
-    struct sockaddr_in client_address;
-    unsigned short worker_port_in_network_order;
-
-    // ************* TASK LISTENER SETUP
-    // Port 0 lets the OS choose a port. The helper returns it in network byte order.
-    if ((listening_socket = create_socket_srv(0, &worker_port_in_network_order)) < 0) {
+    // Port 0 lets the OS choose the task port. The helper returns it in network
+    // byte order, which is also the order the registration message requires.
+    unsigned short task_port_in_network_order;
+    int listening_socket = create_socket_srv(0, &task_port_in_network_order);
+    if (listening_socket < 0) {
         return 1;
     }
-    printf("[WORKER] Task listener created; assigned port (network byte order)=%hu.\n",
-           worker_port_in_network_order);
-    // ********************************************************************
+    printf("[WORKER] Task listener created on port %u.\n",
+           (unsigned int) ntohs(task_port_in_network_order));
 
-    if (register_with_manager(argv[1], argv[2], worker_port_in_network_order) < 0) {
-        // main owns the listener; registration failure prevents serving tasks.
+    if (register_with_manager(argv[1], argv[2], task_port_in_network_order) < 0) {
         close(listening_socket);
         return 1;
     }
+    simulate_failure_before_accept(&simulation);
 
-
-    // ************* CLIENT ACCEPT LOOP
-    while (1) {
-        client_address_size = sizeof(client_address);
-        simulate_failure_before_accept(requests_until_failure);
-        if ((client_socket = accept_connection(listening_socket,
-                                                (struct sockaddr *) &client_address,
-                                                &client_address_size)) < 0) {
-            perror("[WORKER] Could not accept client connection");
-            close(listening_socket);
-            return 1;
-        }
-        printf("[WORKER] Client connected: address=%s; port (network byte order)=%u.\n",
-               inet_ntoa(client_address.sin_addr), client_address.sin_port);
-        connection_handler(listening_socket, client_socket, &requests_until_failure,
-                           failure_request_number);
-    }
-    // ********************************************************************
-
+    // Serving only ends when accepting a client fails.
+    serve_clients(listening_socket, &simulation);
     close(listening_socket);
-    return 0;
+    return 1;
 }
+
+// ************* END OF MAIN EXECUTION FLOW
+// ********************************************************************
