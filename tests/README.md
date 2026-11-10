@@ -434,3 +434,73 @@ Executed checks:
   `Client connected from 127.0.0.1:<port>.`, the registration, the reservation,
   its release after the map disconnected, and both connection closures.
 - `git diff --check`: passed.
+
+
+## Bug fixes found during the review — 2026-11-10
+
+Two defects reported separately during the structural review, fixed on request.
+
+1. `worker_node/worker.c`, `receive_task_string`: the string length came from
+   the network and went straight to `malloc`. A malformed client could make
+   the worker allocate up to 2 GiB, and a length of 0 or a negative value
+   reached `malloc` before being rejected. The length must now be in 1..65536
+   (a local policy far above `PATH_MAX`); otherwise the worker logs
+   `Invalid <field> length N; expected 1..65536 bytes.`, closes the
+   connection and keeps serving. Since the length is now at least 1, the NUL
+   check no longer needs its separate zero-length guard.
+2. `client_node/map.c`, `free_inputs`: the loop index was `ssize_t` compared
+   against a `size_t` count. It is now `size_t`. Harmless at runtime, but
+   `-Wextra` flagged it as a signed/unsigned comparison.
+
+Executed checks:
+
+- `make` from the root: clean build, **no warnings** with `-Wall`. With
+  `-Wall -Wextra -fsyntax-only`, the previous map.c reported the
+  `file_index < file_count` sign comparison and the fixed one does not.
+- `python3 -B tests/test_failures.py`: **18 passed**, 3.788 seconds, exit 0;
+  no build warnings. Artifacts: `/tmp/map-pending-tests-5j3f9mh6`.
+- Manual malformed-length check: with a manager and a registered worker, a
+  Python client connected straight to the worker's task port and sent only a
+  program length of 2^31-1, 0xFFFFFFFF (-1), 0 and 65537. For each, the worker
+  logged the invalid-length message and closed the connection. A normal map
+  job on the same worker afterwards exited 0.
+- `git diff --check`: passed.
+
+Limitation: the map does not check string lengths before sending. A path or
+argument over 64 KiB would be rejected by every worker and the job would end
+with exit 3; no realistic path or argument approaches that size.
+
+
+## Shared task string limit — 2026-11-10
+
+Follow-up to the string-length fix above, which used a worker-local 64 KiB
+limit and left the map unaware of it. The limit is now a protocol constant,
+`WORKER_MAX_TASK_STRING_LENGTH` in `worker_node/worker.h`, set to 131072 bytes
+including the NUL: Linux's limit for one exec argument (`MAX_ARG_STRLEN` with
+4 KiB pages), so a worker never rejects an argument `execvp` would accept.
+`PATH_MAX` (4096) was not used because program arguments are not paths.
+
+- `worker.c` checks received lengths against the shared constant.
+- `map.c` gained `validate_program_arguments`, called from
+  `parse_map_arguments`: an oversized argument ends the map with exit 1 before
+  any worker is reserved. Paths are not checked there, because `stat` in
+  `validate_map_paths` already fails for paths beyond `PATH_MAX`.
+
+This replaces the 64 KiB value and resolves the limitation recorded above.
+
+Executed checks:
+
+- `make` from the root: clean build, **no warnings** with `-Wall`.
+- `python3 -B tests/test_failures.py`: **18 passed**, 4.023 seconds, exit 0;
+  no build warnings. Artifacts: `/tmp/map-pending-tests-ff12dxex`.
+- Map with one program argument of 131071 characters (131072 bytes with the
+  NUL, exactly the limit): exit 0; the worker received the argument for all
+  four tasks.
+- Map with a 131072-character argument: the kernel itself refused to start
+  the map (`Argument list too long`, exit 126). On systems with 4 KiB pages the
+  map's own check is therefore unreachable; it only takes effect where the
+  kernel allows longer arguments (larger page sizes). It was not exercised.
+- Direct lengths sent to the worker's task port: 131073, 0 and 0xFFFFFFFF were
+  each rejected with `Invalid program length N; expected 1..131072 bytes.` and
+  the connection was closed.
+- `git diff --check`: passed.

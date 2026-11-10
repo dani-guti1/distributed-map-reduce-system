@@ -107,6 +107,23 @@ static int parse_positive_integer(const char *text, int *value) {
     return 0;
 }
 
+// Every worker rejects task strings longer than WORKER_MAX_TASK_STRING_LENGTH,
+// so an oversized argument could never be processed. Reject it here, before
+// reserving workers. Paths need no check: stat already fails beyond PATH_MAX.
+static int validate_program_arguments(const struct map_config *config) {
+    for (int argument_index = 0; argument_index < config->program_argument_count;
+         argument_index++) {
+        size_t string_length = strlen(config->program_arguments[argument_index]) + 1;
+        if (string_length > WORKER_MAX_TASK_STRING_LENGTH) {
+            fprintf(stderr, "[MAP] Program argument %d is %zu bytes long; the limit is %d bytes "
+                    "including the terminating NUL.\n",
+                    argument_index + 1, string_length, WORKER_MAX_TASK_STRING_LENGTH);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 // Return 0 for a usable configuration or -1 after reporting invalid arguments.
 // The caller must not use partially populated configuration on failure.
 static int parse_map_arguments(int argc, char *argv[], struct map_config *config) {
@@ -137,6 +154,9 @@ static int parse_map_arguments(int argc, char *argv[], struct map_config *config
     config->program_argument_count = argc - 8;
     config->program_arguments = argv + 8;
 
+    if (validate_program_arguments(config) < 0) {
+        return -1;
+    }
     return validate_map_paths(config);
 }
 
@@ -154,7 +174,7 @@ typedef struct input_entry {
 
 static void free_inputs(input_entry *files, size_t file_count) {
     // Each path has its own allocation, independent of the entry array.
-    for (ssize_t file_index = 0; file_index < file_count; file_index++) {
+    for (size_t file_index = 0; file_index < file_count; file_index++) {
         free(files[file_index].path);
     }
     free(files);

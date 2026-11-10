@@ -11,4 +11,9 @@
 // Sent once the task program exits successfully; closing without it means failure.
 #define WORKER_TASK_COMPLETED 'K'
 
+// Largest string a task may carry, including its terminating NUL. It matches
+// Linux's limit for a single exec argument (MAX_ARG_STRLEN with 4 KiB pages),
+// so the worker never rejects an argument that execvp would accept.
+#define WORKER_MAX_TASK_STRING_LENGTH (128 * 1024)
+
 #endif // _WORKER_H

@@ -214,6 +214,16 @@ static int receive_task_string(int client_socket, char **value, const char *fiel
         return -1;
     }
 
+    // The length comes from the network, so bound it before allocating: a
+    // malformed client could otherwise make the worker allocate up to 2 GiB.
+    // A valid string holds at least its terminating NUL. The map client checks
+    // the same upper limit before reserving workers.
+    if (string_length < 1 || string_length > WORKER_MAX_TASK_STRING_LENGTH) {
+        fprintf(stderr, "[WORKER] Invalid %s length %d; expected 1..%d bytes.\n",
+                field_name, string_length, WORKER_MAX_TASK_STRING_LENGTH);
+        return -1;
+    }
+
     *value = malloc(string_length);
     if (*value == NULL) {
         fprintf(stderr, "[WORKER] Could not allocate %d bytes for %s: %s.\n",
@@ -232,8 +242,8 @@ static int receive_task_string(int client_socket, char **value, const char *fiel
         return -1;
     }
 
-    // Check before using the buffer as a C string. No bytes means no terminator.
-    if (received_bytes <= 0 || (*value)[received_bytes - 1] != '\0') {
+    // Check before using the buffer as a C string; the length is at least 1.
+    if ((*value)[string_length - 1] != '\0') {
         fprintf(stderr, "[WORKER] Received %s without a terminating NUL.\n", field_name);
         return -1;
     }
