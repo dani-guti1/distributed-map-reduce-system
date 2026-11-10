@@ -1,4 +1,4 @@
-// Wire protocol between a worker and the map client that sends it tasks.
+// Wire protocol between a worker and the master that sends it tasks.
 // One connection carries several tasks. Each task is sent as: program,
 // input file and output directory (strings), then block size, block index
 // and argument count (32-bit integers), then one string per argument.

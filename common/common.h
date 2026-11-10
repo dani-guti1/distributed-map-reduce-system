@@ -1,4 +1,4 @@
-// Shared protocol utilities for the manager, workers, and map client.
+// Shared protocol utilities for the manager, the master and the workers.
 
 #ifndef _COMMON_H
 #define _COMMON_H        1

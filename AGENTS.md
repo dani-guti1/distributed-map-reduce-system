@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-This is a C/POSIX distributed map-processing system. `manager_node/` registers workers and assigns them to clients; `worker_node/` executes tasks; `client_node/map.c` partitions input and coordinates work. Shared socket helpers live in `common/`; check corresponding copies or links in node directories when changing interfaces. `programas/` contains example processing programs and scripts. `entrada/` provides sample inputs, and `salida/` contains example output chunks. `ejemplos_sockets/` holds standalone networking examples. `docs/` contains the assignment statements and description of this practical project, along with local build notes. Consult those documents for the project requirements and expected behavior.
+This is a C/POSIX distributed map-processing system. `manager_node/` registers workers and assigns them to clients; `worker_node/` executes tasks; `master_node/master.c` (the master) partitions input and coordinates work. Shared socket helpers live in `common/`; check corresponding copies or links in node directories when changing interfaces. `programas/` contains example processing programs and scripts. `entrada/` provides sample inputs, and `salida/` contains example output chunks. `ejemplos_sockets/` holds standalone networking examples. `docs/` contains the assignment statements and description of this practical project, along with local build notes. Consult those documents for the project requirements and expected behavior.
 
 ## Build, Test, and Development Commands
 
@@ -11,18 +11,18 @@ Use Linux or WSL with GCC, GNU Make, POSIX sockets, and pthreads. From the repos
 ```sh
 make -C manager_node
 make -C worker_node
-make -C client_node
+make -C master_node
 make -C programas
 ```
 
-These build `manager`, `worker`, `map`, and the example C programs in their respective directories. Run `make -C <directory> clean` to remove that module's build products. The root `Makefile` builds (`make`) or cleans (`make clean`) `manager_node`, `worker_node`, and `client_node`; it does not include `programas`, which must still be built with `make -C programas`.
+These build `manager`, `worker`, `master`, and the example C programs in their respective directories. Run `make -C <directory> clean` to remove that module's build products. The root `Makefile` builds (`make`) or cleans (`make clean`) `manager_node`, `worker_node`, and `master_node`; it does not include `programas`, which must still be built with `make -C programas`.
 
 For a local smoke test, run each process in a separate terminal, keeping the repository root as the working directory:
 
 ```sh
 ./manager_node/manager 12345
 ./worker_node/worker localhost 12345
-./client_node/map localhost 12345 1 26 entrada/abecedario.txt salida programas/swap_case
+./master_node/master localhost 12345 1 26 entrada/abecedario.txt salida programas/swap_case
 ```
 
 Start additional workers before increasing the client's worker-count argument.
@@ -93,7 +93,7 @@ explícitos, sin exigir conocimiento previo de su implementación.
 1. Antes de iniciar la refactorización, revisar el código y los enunciados de
    `docs/`, identificar componentes, dependencias y restricciones, y presentar una
    estructura propuesta. En cada incremento, revisar de nuevo la parte afectada.
-2. Priorizar `client_node/map.c`, `manager_node/manager.c` y `worker_node/worker.c`.
+2. Priorizar `master_node/master.c`, `manager_node/manager.c` y `worker_node/worker.c`.
    Cualquier cambio necesario en cabeceras, utilidades o pruebas debe figurar en
    el alcance propuesto. Respetar las restricciones del material proporcionado,
    en particular `srv_addr_arr.c` y `srv_addr_arr.h`.
@@ -146,7 +146,7 @@ User-facing explanations in this chat may remain in Spanish.
 - Preserve console output that makes execution progress and control flow visible.
   Do not remove useful diagnostics merely to shorten or clean up the code.
 - Prefix every project-authored runtime message with its emitting component in
-  uppercase square brackets: `[MANAGER]`, `[WORKER]`, or `[MAP]`. Use the same prefix
+  uppercase square brackets: `[MANAGER]`, `[WORKER]`, or `[MASTER]`. Use the same prefix
   for informational messages, errors, and continuation lines.
 - Write clear, specific English messages stating the event or operation, relevant
   context, and outcome. Include worker addresses, task or block identifiers, file

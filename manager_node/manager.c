@@ -1,5 +1,5 @@
-// Manager node: keeps the registry of available workers and lends them to map
-// clients. Every connection is served by its own detached thread and carries
+// Manager node: keeps the registry of available workers and lends them to
+// masters. Every connection is served by its own detached thread and carries
 // exactly one request: a worker registration or a worker reservation.
 
 #include <arpa/inet.h>
@@ -88,7 +88,7 @@ static void handle_worker_registration(int worker_socket,
 // ---------------------------------------------------------------------------
 // Worker reservation
 //
-// A map client asks for N workers, receives their task endpoints and keeps the
+// A master asks for N workers, receives their task endpoints and keeps the
 // connection open while its job runs. The workers stay reserved until that
 // connection closes, and are then released for other clients.
 // ---------------------------------------------------------------------------

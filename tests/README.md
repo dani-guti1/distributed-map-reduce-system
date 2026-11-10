@@ -13,7 +13,7 @@ Requires Python 3 (standard library only), GCC/cc, GNU Make, GNU coreutils
 
 The suite copies `common/` sources and headers, plus the C sources, headers, and
 Makefiles of each module, into a fresh `/tmp/map-pending-tests-*` directory and
-runs `make clean` and `make all` for manager_node, worker_node, client_node, and
+runs `make clean` and `make all` for manager_node, worker_node, master_node, and
 programas there. The node Makefiles locate `common/` through `VPATH = ../common`.
 Existing repository binaries are neither reused nor modified. Logs, generated
 input, output, and binaries remain under that temporary directory for inspection.
@@ -527,4 +527,35 @@ Executed checks:
   no build warnings. Artifacts: `/tmp/map-pending-tests-gtpv4zmd`.
 - Manual run with a manager, one worker and a one-worker map job: map exit 0;
   the manager logged registration, reservation and release as before.
+- `git diff --check`: passed.
+
+
+## Rename: map client → master — 2026-11-10
+
+The client that splits the input and schedules tasks is now called the master,
+matching its role in the master-worker architecture and the assignment's own
+term ("maestro"). Entries above this one keep the old names as a historical
+record: `client_node/map.c` is now `master_node/master.c`, the executable
+`map` is now `master`, and the `[MAP]` log prefix is now `[MASTER]`.
+
+- `git mv` moved `client_node/` to `master_node/` and `map.c` to `master.c`.
+- Identifiers: `map_config` → `master_config`, `parse_map_arguments` →
+  `parse_master_arguments`, `validate_map_paths` → `validate_job_paths`.
+  `map_job` and `map_task` keep their names: they describe the map job and its
+  tasks, which the master coordinates, not the process.
+- Comments that said "map client" in manager, worker, their headers and
+  `common.h` now say "master". The supplied `common_cln.h` was not modified.
+- Root Makefile, master Makefile, `.gitignore`, `tests/test_failures.py`
+  (module list, binary path, log labels), `CLAUDE.md` and `AGENTS.md` updated.
+  The temporary directory prefix `map-pending-tests-` was kept so earlier
+  artifact paths in this record stay recognizable.
+
+Executed checks:
+
+- `make` from the root: builds `manager_node/manager`, `worker_node/worker` and
+  `master_node/master`, **no warnings** with `-Wall`.
+- `python3 -B tests/test_failures.py`: **18 passed**, 4.150 seconds, exit 0;
+  no build warnings. Artifacts: `/tmp/map-pending-tests-a40ymxow`.
+- Manual run with a manager, one worker and `./master_node/master` on
+  `entrada/abecedario.txt`: exit 0, every message prefixed with `[MASTER]`.
 - `git diff --check`: passed.

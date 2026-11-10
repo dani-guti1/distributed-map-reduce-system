@@ -1,4 +1,4 @@
-# Builds the map client. Shared sources are compiled from ../common through VPATH;
+# Builds the master. Shared sources are compiled from ../common through VPATH;
 # manager.h and worker.h supply the reservation and task protocol constants.
 VPATH    = ../common
 CPPFLAGS = -I../common -I../manager_node -I../worker_node
@@ -7,16 +7,16 @@ CPPFLAGS = -I../common -I../manager_node -I../worker_node
 # empty rule per header, so deleting or renaming a header does not break make.
 CFLAGS   = -Wall -g -std=gnu17 -MMD -MP
 
-OBJECTS = map.o common.o common_cln.o
+OBJECTS = master.o common.o common_cln.o
 
 .PHONY: all clean
 
-all: map
+all: master
 
-map: $(OBJECTS)
+master: $(OBJECTS)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 clean:
-	rm -f map $(OBJECTS) $(OBJECTS:.o=.d)
+	rm -f master $(OBJECTS) $(OBJECTS:.o=.d)
 
 -include $(OBJECTS:.o=.d)

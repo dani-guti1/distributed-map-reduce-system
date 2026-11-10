@@ -1,4 +1,4 @@
-SUBDIRS := manager_node worker_node client_node
+SUBDIRS := manager_node worker_node master_node
 
 .PHONY: all clean $(SUBDIRS)
 

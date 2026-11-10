@@ -21,7 +21,7 @@
 
 // Strings and the argument array borrow storage from argv for the whole run.
 // The configuration owns no allocations and does not require cleanup.
-struct map_config {
+struct master_config {
     const char *manager_host;
     const char *manager_port;
     int worker_count;
@@ -66,12 +66,12 @@ static int file_info(const char *path, int *is_regular_file, int *is_directory,
 // Check that the input can be read, the output directory written and the program
 // executed, before reserving any worker. The input type is recorded before the
 // output check reuses is_directory, so the two results never mix.
-static int validate_map_paths(struct map_config *config) {
+static int validate_job_paths(struct master_config *config) {
     int is_regular_file, is_directory, is_readable, is_writable, is_executable;
     int result = file_info(config->input_path, &is_regular_file, &is_directory,
                            &is_readable, NULL, NULL, NULL);
     if (result == -1 || (!is_regular_file && !is_directory) || !is_readable) {
-        fprintf(stderr, "[MAP] Invalid input path: %s.\n", config->input_path);
+        fprintf(stderr, "[MASTER] Invalid input path: %s.\n", config->input_path);
         return -1;
     }
     config->input_is_directory = is_directory;
@@ -79,14 +79,14 @@ static int validate_map_paths(struct map_config *config) {
     result = file_info(config->output_directory, NULL, &is_directory,
                        NULL, &is_writable, NULL, NULL);
     if (result == -1 || !is_directory || !is_writable) {
-        fprintf(stderr, "[MAP] Invalid output directory: %s.\n", config->output_directory);
+        fprintf(stderr, "[MASTER] Invalid output directory: %s.\n", config->output_directory);
         return -1;
     }
 
     result = file_info(config->program_path, &is_regular_file, NULL,
                        NULL, NULL, &is_executable, NULL);
     if (result == -1 || !is_regular_file || !is_executable) {
-        fprintf(stderr, "[MAP] Invalid processing program: %s.\n", config->program_path);
+        fprintf(stderr, "[MASTER] Invalid processing program: %s.\n", config->program_path);
         return -1;
     }
     return 0;
@@ -110,12 +110,12 @@ static int parse_positive_integer(const char *text, int *value) {
 // Every worker rejects task strings longer than WORKER_MAX_TASK_STRING_LENGTH,
 // so an oversized argument could never be processed. Reject it here, before
 // reserving workers. Paths need no check: stat already fails beyond PATH_MAX.
-static int validate_program_arguments(const struct map_config *config) {
+static int validate_program_arguments(const struct master_config *config) {
     for (int argument_index = 0; argument_index < config->program_argument_count;
          argument_index++) {
         size_t string_length = strlen(config->program_arguments[argument_index]) + 1;
         if (string_length > WORKER_MAX_TASK_STRING_LENGTH) {
-            fprintf(stderr, "[MAP] Program argument %d is %zu bytes long; the limit is %d bytes "
+            fprintf(stderr, "[MASTER] Program argument %d is %zu bytes long; the limit is %d bytes "
                     "including the terminating NUL.\n",
                     argument_index + 1, string_length, WORKER_MAX_TASK_STRING_LENGTH);
             return -1;
@@ -126,25 +126,25 @@ static int validate_program_arguments(const struct map_config *config) {
 
 // Return 0 for a usable configuration or -1 after reporting invalid arguments.
 // The caller must not use partially populated configuration on failure.
-static int parse_map_arguments(int argc, char *argv[], struct map_config *config) {
+static int parse_master_arguments(int argc, char *argv[], struct master_config *config) {
     if (argc < 8) {
-        fprintf(stderr, "[MAP] Usage: %s manager_host manager_port worker_count "
+        fprintf(stderr, "[MASTER] Usage: %s manager_host manager_port worker_count "
                 "block_size input_path output_directory program [args...]\n", argv[0]);
         return -1;
     }
 
     if (parse_port(argv[2], NULL) < 0) {
-        fprintf(stderr, "[MAP] Manager port must be decimal digits in the range 0..65535.\n");
+        fprintf(stderr, "[MASTER] Manager port must be decimal digits in the range 0..65535.\n");
         return -1;
     }
     config->manager_host = argv[1];
     config->manager_port = argv[2];
     if (parse_positive_integer(argv[3], &config->worker_count) < 0) {
-        fprintf(stderr, "[MAP] Invalid worker count: %s.\n", argv[3]);
+        fprintf(stderr, "[MASTER] Invalid worker count: %s.\n", argv[3]);
         return -1;
     }
     if (parse_positive_integer(argv[4], &config->block_size) < 0) {
-        fprintf(stderr, "[MAP] Invalid block size: %s.\n", argv[4]);
+        fprintf(stderr, "[MASTER] Invalid block size: %s.\n", argv[4]);
         return -1;
     }
     config->input_path = argv[5];
@@ -157,7 +157,7 @@ static int parse_map_arguments(int argc, char *argv[], struct map_config *config
     if (validate_program_arguments(config) < 0) {
         return -1;
     }
-    return validate_map_paths(config);
+    return validate_job_paths(config);
 }
 
 // ************* END OF COMMAND-LINE CONFIGURATION
@@ -189,7 +189,7 @@ static int add_input(input_entry **files, size_t *file_count, int *total_task_co
     // Round up to include a final block smaller than block_size.
     off_t block_count = file_size / block_size + (file_size % block_size != 0);
     if (block_count > INT_MAX - *total_task_count) {
-        fprintf(stderr, "[MAP] Too many input blocks; task count exceeds INT_MAX.\n");
+        fprintf(stderr, "[MASTER] Too many input blocks; task count exceeds INT_MAX.\n");
         return -1;
     }
 
@@ -225,7 +225,7 @@ static int collect_inputs(const char *path, int is_directory, int block_size,
     // Inspect only immediate entries; subdirectories do not generate tasks.
     DIR *directory = opendir(path);
     if (!directory) {
-        perror("[MAP] Could not open input directory");
+        perror("[MASTER] Could not open input directory");
         return -1;
     }
     struct dirent *entry;
@@ -243,12 +243,12 @@ static int collect_inputs(const char *path, int is_directory, int block_size,
         }
         snprintf(full_path, path_length, "%s/%s", path, entry->d_name);
         if (stat(full_path, &file_status) < 0) {
-            perror("[MAP] Could not inspect input entry");
+            perror("[MASTER] Could not inspect input entry");
             result = -1;
         } else if (S_ISREG(file_status.st_mode) && file_status.st_size > 0) {
             // Only readable, nonempty regular files are added.
             if (access(full_path, R_OK) < 0) {
-                perror("[MAP] Could not access input file for reading");
+                perror("[MASTER] Could not access input file for reading");
                 result = -1;
             } else {
                 result = add_input(files, file_count, total_task_count, full_path,
@@ -298,7 +298,7 @@ static const char *task_input(const input_entry *files, int task_index, int *blo
 
 // The scheduler supplies a valid global index from the collected input tasks.
 // Building a task neither advances scheduling counters nor changes the retry queue.
-static struct map_task build_task(const struct map_config *config,
+static struct map_task build_task(const struct master_config *config,
                                   const input_entry *files, int task_index) {
     int block_index;
     const char *input_path = task_input(files, task_index, &block_index);
@@ -323,27 +323,27 @@ static struct map_task build_task(const struct map_config *config,
 // Return an open manager socket after the request writes, or -1 on failure.
 // The caller must read the reply to learn whether the reservation was granted,
 // then keep this socket open for the job; closing it releases the reservation.
-static int request_worker_reservation(const struct map_config *config) {
+static int request_worker_reservation(const struct master_config *config) {
     int manager_socket = create_socket_cln_by_name(config->manager_host,
                                                   config->manager_port);
     if (manager_socket < 0) {
         return -1;
     }
 
-    printf("[MAP] Requesting %d workers from manager %s:%s.\n",
+    printf("[MASTER] Requesting %d workers from manager %s:%s.\n",
            config->worker_count, config->manager_host, config->manager_port);
 
     // The request byte is followed by a 32-bit count in network byte order.
     char reservation_identifier = MANAGER_REQUEST_WORKER_RESERVATION;
     if (send_all(manager_socket, &reservation_identifier, sizeof(reservation_identifier)) < 0) {
-        perror("[MAP] Could not send worker reservation identifier");
+        perror("[MASTER] Could not send worker reservation identifier");
         close(manager_socket);
         return -1;
     }
     uint32_t worker_count_in_network_order = htonl((uint32_t) config->worker_count);
     if (send_all(manager_socket, &worker_count_in_network_order,
                  sizeof(worker_count_in_network_order)) < 0) {
-        perror("[MAP] Could not send requested worker count");
+        perror("[MASTER] Could not send requested worker count");
         close(manager_socket);
         return -1;
     }
@@ -365,9 +365,9 @@ static int receive_worker_endpoint(int manager_socket, struct worker_endpoint *e
                                         sizeof(endpoint->address_in_network_order));
     if (received_bytes != sizeof(endpoint->address_in_network_order)) {
         if (received_bytes < 0) {
-            perror("[MAP] Could not receive worker IP address");
+            perror("[MASTER] Could not receive worker IP address");
         } else {
-            fprintf(stderr, "[MAP] Incomplete worker IP address: received %zd of %zu bytes.\n",
+            fprintf(stderr, "[MASTER] Incomplete worker IP address: received %zd of %zu bytes.\n",
                     received_bytes, sizeof(endpoint->address_in_network_order));
         }
         return -1;
@@ -375,7 +375,7 @@ static int receive_worker_endpoint(int manager_socket, struct worker_endpoint *e
 
     // A denial consists only of this marker; no port follows it.
     if (endpoint->address_in_network_order == MANAGER_RESERVATION_DENIED) {
-        fprintf(stderr, "[MAP] Manager denied the worker reservation.\n");
+        fprintf(stderr, "[MASTER] Manager denied the worker reservation.\n");
         return -1;
     }
 
@@ -383,16 +383,16 @@ static int receive_worker_endpoint(int manager_socket, struct worker_endpoint *e
                                  sizeof(endpoint->port_in_network_order));
     if (received_bytes != sizeof(endpoint->port_in_network_order)) {
         if (received_bytes < 0) {
-            perror("[MAP] Could not receive worker port");
+            perror("[MASTER] Could not receive worker port");
         } else {
-            fprintf(stderr, "[MAP] Incomplete worker port: received %zd of %zu bytes.\n",
+            fprintf(stderr, "[MASTER] Incomplete worker port: received %zd of %zu bytes.\n",
                     received_bytes, sizeof(endpoint->port_in_network_order));
         }
         return -1;
     }
 
     struct in_addr worker_address = { .s_addr = endpoint->address_in_network_order };
-    printf("[MAP] Worker endpoint received: %s:%u.\n",
+    printf("[MASTER] Worker endpoint received: %s:%u.\n",
            inet_ntoa(worker_address), ntohs(endpoint->port_in_network_order));
     return 0;
 }
@@ -404,12 +404,12 @@ static int connect_reserved_worker(const struct worker_endpoint *endpoint,
     int worker_socket = create_socket_cln_by_addr(endpoint->address_in_network_order,
                                                   endpoint->port_in_network_order);
     if (worker_socket < 0) {
-        printf("[MAP] Reserved worker %d is unreachable; excluded from this job.\n",
+        printf("[MASTER] Reserved worker %d is unreachable; excluded from this job.\n",
                worker_number);
         return -1;
     }
 
-    printf("[MAP] Reserved worker %d connected on socket %d.\n",
+    printf("[MASTER] Reserved worker %d connected on socket %d.\n",
            worker_number, worker_socket);
     return worker_socket;
 }
@@ -427,12 +427,12 @@ static int send_task_string(int worker_socket, const char *value, const char *fi
     size_t string_length = strlen(value) + 1;
     uint32_t length_in_network_order = htonl((uint32_t) string_length);
     if (send_all(worker_socket, &length_in_network_order, sizeof(length_in_network_order)) < 0) {
-        fprintf(stderr, "[MAP] Could not send %s length to socket %d: %s.\n",
+        fprintf(stderr, "[MASTER] Could not send %s length to socket %d: %s.\n",
                 field_name, worker_socket, strerror(errno));
         return -1;
     }
     if (send_all(worker_socket, value, string_length) < 0) {
-        fprintf(stderr, "[MAP] Could not send %s contents to socket %d: %s.\n",
+        fprintf(stderr, "[MASTER] Could not send %s contents to socket %d: %s.\n",
                 field_name, worker_socket, strerror(errno));
         return -1;
     }
@@ -452,7 +452,7 @@ static int send_task(int worker_socket, const struct map_task *task) {
     uint32_t block_size_in_network_order = htonl((uint32_t) task->block_size);
     if (send_all(worker_socket, &block_size_in_network_order,
                  sizeof(block_size_in_network_order)) < 0) {
-        perror("[MAP] Could not send task block size");
+        perror("[MASTER] Could not send task block size");
         return -1;
     }
 
@@ -460,21 +460,21 @@ static int send_task(int worker_socket, const struct map_task *task) {
     uint32_t block_index_in_network_order = htonl((uint32_t) task->block_index);
     if (send_all(worker_socket, &block_index_in_network_order,
                  sizeof(block_index_in_network_order)) < 0) {
-        perror("[MAP] Could not send task block index");
+        perror("[MASTER] Could not send task block index");
         return -1;
     }
 
     uint32_t argument_count_in_network_order = htonl((uint32_t) task->argument_count);
     if (send_all(worker_socket, &argument_count_in_network_order,
                  sizeof(argument_count_in_network_order)) < 0) {
-        perror("[MAP] Could not send task argument count");
+        perror("[MASTER] Could not send task argument count");
         return -1;
     }
 
     for (int argument_index = 0; argument_index < task->argument_count; argument_index++) {
         if (send_task_string(worker_socket, task->arguments[argument_index],
                              "program argument") < 0) {
-            fprintf(stderr, "[MAP] Failed to send argument %d of %d for block %d.\n",
+            fprintf(stderr, "[MASTER] Failed to send argument %d of %d for block %d.\n",
                     argument_index + 1, task->argument_count, task->block_index);
             return -1;
         }
@@ -564,7 +564,7 @@ static int select_next_task(struct map_job *job, int worker_socket) {
         int task_index = pending_tasks->entries[pending_tasks->head];
         pending_tasks->head = (pending_tasks->head + 1) % pending_tasks->capacity;
         pending_tasks->count--;
-        printf("[MAP] Reassigning pending task %d in FIFO order to socket %d.\n",
+        printf("[MASTER] Reassigning pending task %d in FIFO order to socket %d.\n",
                task_index + 1, worker_socket);
         return task_index;
     }
@@ -572,7 +572,7 @@ static int select_next_task(struct map_job *job, int worker_socket) {
     if (job->unassigned_task_count > 0) {
         int task_index = job->total_task_count - job->unassigned_task_count;
         job->unassigned_task_count--;
-        printf("[MAP] Assigning new task %d to socket %d.\n", task_index + 1, worker_socket);
+        printf("[MASTER] Assigning new task %d to socket %d.\n", task_index + 1, worker_socket);
         return task_index;
     }
 
@@ -595,7 +595,7 @@ static void enqueue_available_worker(struct map_job *job, int worker_index) {
     struct worker_complete_info *worker = &job->workers[worker_index];
     worker->state = WORKER_AVAILABLE;
     job->available_workers.entries[job->available_workers.count++] = worker_index;
-    printf("[MAP] Worker available and connected on socket %d; added to FIFO tail.\n",
+    printf("[MASTER] Worker available and connected on socket %d; added to FIFO tail.\n",
            worker->socket);
 }
 
@@ -675,7 +675,7 @@ static int connect_next_reserved_worker(struct map_job *job) {
         if (worker->state != WORKER_RESERVED) {
             continue;
         }
-        printf("[MAP] Trying unused reserved worker %d for pending work.\n",
+        printf("[MASTER] Trying unused reserved worker %d for pending work.\n",
                worker_index + 1);
         worker->socket = connect_reserved_worker(&worker->endpoint, worker_index + 1);
         if (worker->socket < 0) {
@@ -698,7 +698,7 @@ static int connect_next_reserved_worker(struct map_job *job) {
 // Connect a newly reserved worker and send it the next unassigned input task.
 // An unreachable worker is discarded without consuming a task. A failed send
 // still consumes the input task, which then waits in the pending FIFO.
-static void start_initial_task(const struct map_config *config, const input_entry *files,
+static void start_initial_task(const struct master_config *config, const input_entry *files,
                                struct map_job *job, int worker_index) {
     struct worker_complete_info *worker = &job->workers[worker_index];
     worker->socket = connect_reserved_worker(&worker->endpoint, worker_index + 1);
@@ -712,11 +712,11 @@ static void start_initial_task(const struct map_config *config, const input_entr
     worker->state = WORKER_BUSY;
     worker->assigned_task_index = task_index;
     job->active_worker_count++;
-    printf("[MAP] Sending initial task %d: input=%s; block=%d; socket=%d.\n",
+    printf("[MASTER] Sending initial task %d: input=%s; block=%d; socket=%d.\n",
            task_index + 1, task.input_file, task.block_index, worker->socket);
     if (send_task(worker->socket, &task) < 0) {
         enqueue_pending_task(&job->pending_tasks, task_index);
-        printf("[MAP] Initial task %d queued for retry after send failure.\n", task_index + 1);
+        printf("[MASTER] Initial task %d queued for retry after send failure.\n", task_index + 1);
         disconnect_worker(job, worker);
     }
     job->unassigned_task_count--;
@@ -727,7 +727,7 @@ static void start_initial_task(const struct map_config *config, const input_entr
 // unconnected as spares that recovery can use if a connected worker fails.
 // Return 0 after the whole reservation, or -1 if the manager denied it or its
 // reply failed. The caller owns the connections opened before a failure.
-static int dispatch_initial_tasks(const struct map_config *config, const input_entry *files,
+static int dispatch_initial_tasks(const struct master_config *config, const input_entry *files,
                                   int manager_socket, struct map_job *job) {
     // The manager sends exactly one endpoint per requested worker.
     for (int reserved_index = 0; reserved_index < config->worker_count; reserved_index++) {
@@ -748,7 +748,7 @@ static int dispatch_initial_tasks(const struct map_config *config, const input_e
         // now. Keep it as an unconnected spare instead of stopping the loop:
         // recovery connects spares in reservation order when a worker fails.
         if (job->unassigned_task_count == 0) {
-            printf("[MAP] Reserved worker %d not connected: all input tasks are already "
+            printf("[MASTER] Reserved worker %d not connected: all input tasks are already "
                    "assigned. Kept as a spare to recover a failed task if no connected "
                    "worker is free.\n", worker_index + 1);
             continue;
@@ -757,7 +757,7 @@ static int dispatch_initial_tasks(const struct map_config *config, const input_e
     }
 
     // Recovery may still connect unused reservations if initial sends failed.
-    printf("[MAP] Initial dispatch complete: %d workers connected; %d tasks unassigned.\n",
+    printf("[MASTER] Initial dispatch complete: %d workers connected; %d tasks unassigned.\n",
            job->active_worker_count, job->unassigned_task_count);
     return 0;
 }
@@ -773,7 +773,7 @@ static int dispatch_initial_tasks(const struct map_config *config, const input_e
 // All completions enter the worker FIFO first, without bypassing older entries.
 // Unused reservations are attempted only when no connected worker is idle.
 // Failed sends discard the worker and append the task for another attempt.
-static void dispatch_available_workers(const struct map_config *config,
+static void dispatch_available_workers(const struct master_config *config,
                                         const input_entry *files,
                                         struct map_job *job) {
     while (job->pending_tasks.count > 0 || job->unassigned_task_count > 0) {
@@ -794,7 +794,7 @@ static void dispatch_available_workers(const struct map_config *config,
         worker->state = WORKER_BUSY;
         if (send_task(worker->socket, &task) < 0) {
             enqueue_pending_task(&job->pending_tasks, task_index);
-            printf("[MAP] Send failure. Task %d queued in FIFO.\n", task_index + 1);
+            printf("[MASTER] Send failure. Task %d queued in FIFO.\n", task_index + 1);
             disconnect_worker(job, worker);
         }
     }
@@ -808,10 +808,10 @@ static void discard_worker(struct map_job *job, int worker_index) {
     if (worker->state == WORKER_BUSY) { // then save its task before disconnecting
         int task_index = worker->assigned_task_index;
         enqueue_pending_task(&job->pending_tasks, task_index);
-        printf("[MAP] Worker disconnected (socket %d). Task %d queued in FIFO; pending: %d.\n",
+        printf("[MASTER] Worker disconnected (socket %d). Task %d queued in FIFO; pending: %d.\n",
                worker->socket, task_index + 1, job->pending_tasks.count);
     } else {
-        printf("[MAP] Available worker disconnected (socket %d), with no assigned task.\n",
+        printf("[MASTER] Available worker disconnected (socket %d), with no assigned task.\n",
                worker->socket);
         remove_available_worker(&job->available_workers, worker_index);
     }
@@ -831,10 +831,10 @@ static int handle_worker_response(struct map_job *job, int worker_index) {
 
     // Only a busy worker may confirm its current assignment.
     if (response != WORKER_TASK_COMPLETED || worker->state != WORKER_BUSY) {
-        fprintf(stderr, "[MAP] Unexpected worker response on socket %d.\n", worker->socket);
+        fprintf(stderr, "[MASTER] Unexpected worker response on socket %d.\n", worker->socket);
         return -1;
     }
-    printf("[MAP] Task %d confirmed by worker on socket %d.\n",
+    printf("[MASTER] Task %d confirmed by worker on socket %d.\n",
            worker->assigned_task_index + 1, worker->socket);
     job->completed_task_count++;
     enqueue_available_worker(job, worker_index);
@@ -861,20 +861,20 @@ static int handle_ready_workers(struct map_job *job, const fd_set *ready_sockets
 // Alternate scheduling and waiting until every task has been confirmed.
 // Return the process exit status: 0 on completion, 1 if waiting fails or a
 // worker breaks the protocol, or 3 if unfinished work has no worker left.
-static int run_until_all_tasks_confirmed(const struct map_config *config,
+static int run_until_all_tasks_confirmed(const struct master_config *config,
                                          const input_entry *files, struct map_job *job) {
     while (job->completed_task_count < job->total_task_count) {
         // Schedule before waiting or declaring exhaustion: unused reservations
         // can recover pending work even when no connected worker remains.
         dispatch_available_workers(config, files, job);
         if (job->active_worker_count == 0) {
-            fprintf(stderr, "[MAP] No workers available with unfinished work; exiting with status 3.\n");
+            fprintf(stderr, "[MASTER] No workers available with unfinished work; exiting with status 3.\n");
             return 3;
         }
 
         fd_set ready_sockets;
         if (wait_for_worker_responses(job, &ready_sockets) < 0) {
-            perror("[MAP] Could not wait for worker responses");
+            perror("[MASTER] Could not wait for worker responses");
             return 1;
         }
         if (handle_ready_workers(job, &ready_sockets) < 0) {
@@ -891,8 +891,8 @@ static int run_until_all_tasks_confirmed(const struct map_config *config,
 // ************* MAIN EXECUTION FLOW
 
 int main(int argc, char *argv[]) {
-    struct map_config config;
-    if (parse_map_arguments(argc, argv, &config) < 0) {
+    struct master_config config;
+    if (parse_master_arguments(argc, argv, &config) < 0) {
         return 1;
     }
 
@@ -944,11 +944,11 @@ int main(int argc, char *argv[]) {
 
     if (dispatch_initial_tasks(&config, files, manager_socket, &job) < 0) {
         int closed_connection_count = close_all_workers(&job);
-        printf("[MAP] Closed %d worker connections after reservation reply failure.\n",
+        printf("[MASTER] Closed %d worker connections after reservation reply failure.\n",
                closed_connection_count);
         free_inputs(files, file_count);
         close(manager_socket);
-        printf("[MAP] Manager connection closed after reservation reply failure.\n");
+        printf("[MASTER] Manager connection closed after reservation reply failure.\n");
         return 2;
     }
 
@@ -959,7 +959,7 @@ int main(int argc, char *argv[]) {
     close(manager_socket);
     free_inputs(files, file_count);
     if (exit_status == 0) {
-        printf("[MAP] All tasks completed and confirmed.\n");
+        printf("[MASTER] All tasks completed and confirmed.\n");
     }
     return exit_status;
 }

@@ -1,5 +1,5 @@
 // Wire protocol between the manager and its clients. Workers register their
-// task endpoint; map clients reserve workers for one job. Every connection
+// task endpoint; masters reserve workers for one job. Every connection
 // starts with a single request byte and carries exactly one request.
 
 #ifndef _MANAGER_H

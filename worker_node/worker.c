@@ -21,7 +21,7 @@
 // ********************************************************************
 // ************* FAILURE SIMULATION
 
-// Optional crash used to test the map client's recovery. The countdown lives in
+// Optional crash used to test the master's recovery. The countdown lives in
 // main so it continues across successive client connections.
 struct failure_simulation {
     // -1 disables the simulation; 0 fails before accepting any client;
@@ -63,7 +63,7 @@ static int configure_failure_simulation(const char *argument,
 
 // Called once, after registration and before the first accept. Exiting here
 // leaves the manager with a registered but unreachable worker, which is how the
-// map client's connection-failure handling is tested.
+// master's connection-failure handling is tested.
 static void simulate_failure_before_accept(const struct failure_simulation *simulation) {
     if (simulation->requests_until_failure == 0) {
         printf("[WORKER] Simulated failure before accept: registration completed; "
@@ -216,7 +216,7 @@ static int receive_task_string(int client_socket, char **value, const char *fiel
 
     // The length comes from the network, so bound it before allocating: a
     // malformed client could otherwise make the worker allocate up to 2 GiB.
-    // A valid string holds at least its terminating NUL. The map client checks
+    // A valid string holds at least its terminating NUL. The master checks
     // the same upper limit before reserving workers.
     if (string_length < 1 || string_length > WORKER_MAX_TASK_STRING_LENGTH) {
         fprintf(stderr, "[WORKER] Invalid %s length %d; expected 1..%d bytes.\n",
@@ -573,7 +573,7 @@ static void handle_client_connection(int listening_socket, int client_socket,
     printf("[WORKER] Client connection closed.\n");
 }
 
-// Accept clients one at a time: a worker serves a single map client at once.
+// Accept clients one at a time: a worker serves a single master at once.
 // Returns only if accept fails; the caller still owns the listener.
 static void serve_clients(int listening_socket, struct failure_simulation *simulation) {
     while (1) {
