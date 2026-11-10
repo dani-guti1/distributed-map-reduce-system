@@ -1,14 +1,15 @@
-#include <netinet/in.h>
 #include <arpa/inet.h>
-#include <stdio.h>
-#include <stdint.h>
-#include <unistd.h>
-#include <stdlib.h>
+#include <netinet/in.h>
 #include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+
+#include "common.h"
 #include "common_srv.h"
 #include "manager.h"
-#include "common.h"
 #include "srv_addr_arr.h"
 
 // ************************ PER-CONNECTION THREAD CONTEXT
@@ -21,9 +22,20 @@ typedef struct connection_context {
 } connection_context;
 // ******************************************************************************************
 
+// ************************ ADDRESS FORMATTING
+// Write a dotted IPv4 address into the caller's buffer, or "unknown" on failure.
+// inet_ntoa would return a static buffer shared by every thread; connection
+// threads log concurrently, so each caller supplies its own storage instead.
+static void format_ipv4_address(struct in_addr address, char text[INET_ADDRSTRLEN]) {
+    if (inet_ntop(AF_INET, &address, text, INET_ADDRSTRLEN) == NULL) {
+        snprintf(text, INET_ADDRSTRLEN, "unknown");
+    }
+}
+// ******************************************************************************************
 
 // ********************************************************************
 // ************* WORKER REGISTRATION
+
 // The caller has consumed the registration request byte and retains ownership
 // of the socket and registry. The confirmation byte is sent only after the
 // worker has been added to the registry.
@@ -32,10 +44,7 @@ static void handle_worker_registration(int worker_socket,
                                        srv_addr_arr *worker_registry) {
     struct in_addr worker_address = { .s_addr = worker_ip_in_network_order };
     char worker_ip[INET_ADDRSTRLEN];
-    // Use a local buffer because multiple registration threads can log at once.
-    if (inet_ntop(AF_INET, &worker_address, worker_ip, sizeof(worker_ip)) == NULL) {
-        snprintf(worker_ip, sizeof(worker_ip), "unknown");
-    }
+    format_ipv4_address(worker_address, worker_ip);
     printf("[MANAGER] Registration requested by worker at %s; waiting for its task port.\n",
            worker_ip);
 
@@ -84,9 +93,9 @@ static void handle_worker_registration(int worker_socket,
     printf("[MANAGER] Registration confirmation sent to worker at %s:%u.\n",
            worker_ip, (unsigned int) ntohs(worker_port_in_network_order));
 }
+
 // ************* END OF WORKER REGISTRATION
 // ********************************************************************
-
 
 // ********************************************************************
 // ************* RESERVED WORKER ADDRESSES
@@ -135,9 +144,9 @@ static int send_reserved_worker_addresses(int client_socket,
     }
     return 0;
 }
+
 // ************* END OF RESERVED WORKER ADDRESSES
 // ********************************************************************
-
 
 // ************************ WAITING FOR THE RESERVATION OWNER
 static void wait_for_reservation_owner(int client_socket) {
@@ -165,7 +174,6 @@ static void wait_for_reservation_owner(int client_socket) {
 }
 // ******************************************************************************************
 
-
 // ************************ RELEASING RESERVED WORKERS
 static void release_reserved_workers(int client_socket,
                                      srv_addr_arr *worker_registry,
@@ -183,11 +191,12 @@ static void release_reserved_workers(int client_socket,
 }
 // ******************************************************************************************
 
-
 // ********************************************************************
 // ************* WORKER RESERVATION LIFECYCLE
-// The caller has consumed the reservation request byte and owns the connection. Unlike registration,
-// a successful reservation remains associated with this connection until job end.
+
+// The caller has consumed the reservation request byte and owns the connection.
+// Unlike registration, a successful reservation remains associated with this
+// connection until the client's job ends.
 static void handle_worker_reservation(int client_socket, srv_addr_arr *worker_registry) {
     // The reservation count is a 32-bit field in network byte order.
     uint32_t worker_count_in_network_order;
@@ -234,12 +243,13 @@ static void handle_worker_reservation(int client_socket, srv_addr_arr *worker_re
     release_reserved_workers(client_socket, worker_registry,
                              requested_worker_count, reserved_worker_ids);
 }
+
 // ************* END OF WORKER RESERVATION LIFECYCLE
 // ********************************************************************
 
-
 // ********************************************************************
 // ************* CONNECTION REQUEST DISPATCH
+
 // One connection carries one request. Registration finishes immediately, while
 // reservation keeps this thread occupied until the client's job ends.
 static void *handle_client_connection(void *argument) {
@@ -286,9 +296,9 @@ static void *handle_client_connection(void *argument) {
     }
     return NULL;
 }
+
 // ************* END OF CONNECTION REQUEST DISPATCH
 // ********************************************************************
-
 
 // ************************ STARTING A CONNECTION THREAD
 static void start_connection_thread(int client_socket,
@@ -322,7 +332,6 @@ static void start_connection_thread(int client_socket,
 }
 // ******************************************************************************************
 
-
 // ************************ CONFIGURING DETACHED THREADS
 // Return 0 with initialized detached attributes owned by the caller, or -1.
 // Failed initialization must not be followed by configuration or destruction.
@@ -351,9 +360,9 @@ static int initialize_thread_attributes(pthread_attr_t *thread_attributes) {
 }
 // ******************************************************************************************
 
-
 // ********************************************************************
 // ************* ACCEPTING CLIENT CONNECTIONS
+
 static int serve_client_connections(int listening_socket, srv_addr_arr *worker_registry) {
     pthread_attr_t thread_attributes;
     if (initialize_thread_attributes(&thread_attributes) < 0) {
@@ -376,34 +385,37 @@ static int serve_client_connections(int listening_socket, srv_addr_arr *worker_r
             }
             return 1;
         }
+        char client_ip[INET_ADDRSTRLEN];
+        format_ipv4_address(client_address.sin_addr, client_ip);
         printf("[MANAGER] Client connected from %s:%u.\n",
-               inet_ntoa(client_address.sin_addr), (unsigned int) ntohs(client_address.sin_port));
+               client_ip, (unsigned int) ntohs(client_address.sin_port));
         start_connection_thread(client_socket, &client_address, worker_registry,
                                 &thread_attributes);
     }
 }
+
 // ************* END OF ACCEPTING CLIENT CONNECTIONS
 // ********************************************************************
 
+// ********************************************************************
+// ************* MAIN EXECUTION FLOW
 
-
-// ************* MANAGER STARTUP
-int main(int argument_count, char *arguments[]) {
-    if (argument_count != 2) {
-        fprintf(stderr, "[MANAGER] Usage: %s port\n", arguments[0]);
+int main(int argc, char *argv[]) {
+    if (argc != 2) {
+        fprintf(stderr, "[MANAGER] Usage: %s port\n", argv[0]);
         return 1;
     }
 
     unsigned short requested_port;
-    if (parse_port(arguments[1], &requested_port) < 0) {
+    if (parse_port(argv[1], &requested_port) < 0) {
         fprintf(stderr, "[MANAGER] Port must be decimal digits in the range 0..65535.\n");
         return 1;
     }
 
-    // The supplied registry has no destructor. It lives until process exit,
-    // including while detached threads are handling active reservations.
-    // TODO: Add registry destruction after coordinating service-thread shutdown
-    // when the protected registry API supports it; it currently has no destructor.
+    // The registry lives until process exit, while detached threads may still be
+    // using it for active reservations.
+    // TODO: Destroy the registry after coordinating service-thread shutdown. Not
+    // possible yet: the protected srv_addr_arr API provides no destructor.
     srv_addr_arr *worker_registry = srv_addr_arr_create();
     if (worker_registry == NULL) {
         fprintf(stderr, "[MANAGER] Failed to create worker registry.\n");
@@ -422,4 +434,6 @@ int main(int argument_count, char *arguments[]) {
     close(listening_socket);
     return exit_status;
 }
+
+// ************* END OF MAIN EXECUTION FLOW
 // ********************************************************************

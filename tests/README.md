@@ -402,3 +402,35 @@ Executed checks:
   - The listener port the worker printed (46107) matched the endpoint the
     map received from the manager, confirming the host-order conversion.
 - `git diff --check`: passed.
+
+
+## Refactoring increment 5: manager.c consistency — 2026-11-10
+
+Formatting and consistency changes to `manager_node/manager.c` only. Behavior,
+protocol, arguments and runtime messages are unchanged.
+
+- `main` already used `argc`/`argv` (changed by the author before this
+  increment). Its section is now a standard MAIN EXECUTION FLOW section with
+  opening and END OF lines, named as in map.c and worker.c.
+- One blank line between sections, and one after each standard section title
+  and before its END OF line, as in map.c and worker.c. Compact sections stay
+  compact: each holds one small function or type.
+- Includes grouped as system headers, then project headers.
+- New `format_ipv4_address` (compact section ADDRESS FORMATTING) wraps
+  `inet_ntop` with a caller-supplied buffer. Worker registration and the accept
+  log both use it; the accept log previously used `inet_ntoa`, whose static
+  buffer is shared by all threads. The printed text is the same.
+- The registry TODO in `main` now says once what is missing and why: the
+  protected `srv_addr_arr` API has no destructor.
+- The reservation-lifecycle header comment was rewrapped to the line width.
+
+Executed checks:
+
+- `make` from the root: clean build, **no warnings** with `-Wall`.
+- `python3 -B tests/test_failures.py`: **18 passed**, 4.098 seconds, exit 0;
+  no build warnings. Artifacts: `/tmp/map-pending-tests-kgs66mls`.
+- Manual run: manager, one worker, map requesting 1 worker on
+  `entrada/abecedario.txt`. Map exit 0. The manager logged both connections as
+  `Client connected from 127.0.0.1:<port>.`, the registration, the reservation,
+  its release after the map disconnected, and both connection closures.
+- `git diff --check`: passed.
