@@ -284,3 +284,74 @@ Second follow-up within increment 2, requested by the author for clarity:
   function header says spares are tried when no connected worker is idle.
 - `python3 -B tests/test_failures.py`: **18 passed**, 3.847 seconds, exit 0;
   no build warnings. Artifacts: `/tmp/map-pending-tests-en5fagom`.
+
+
+## Refactoring increment 3: protocol constants — 2026-11-10
+
+The protocol bytes and the reservation denial marker were repeated as literals
+in all three programs. They are now named once in the shared headers that the
+course template reserves for definitions shared with each server's clients:
+
+- `manager_node/manager.h`: `MANAGER_REQUEST_WORKER_REGISTRATION` ('W'),
+  `MANAGER_REQUEST_WORKER_RESERVATION` ('M'), `MANAGER_REGISTRATION_CONFIRMED`
+  ('K') and `MANAGER_RESERVATION_DENIED` (`INADDR_NONE`).
+- `worker_node/worker.h`: `WORKER_TASK_COMPLETED` ('K'), plus a description
+  of the task message layout that `send_task` and `receive_task` share.
+
+Both headers replace the template's Spanish placeholder comments with English
+protocol documentation. `map.c` now includes both headers and `worker.c`
+includes `manager.h`. `manager.c` gained `send_reservation_denial`, replacing
+three copies of the denial send; their three send-failure messages became one,
+`[MANAGER] Failed to send reservation denial`. The messages explaining why a
+reservation is denied are unchanged, and no test asserted the old texts. The
+worker's unexpected-registration-reply message prints the expected byte from
+the constant; its text is unchanged. The wire bytes are identical.
+
+Executed checks:
+
+- Clean builds of manager, worker and map from a copy of the tree:
+  **no warnings** with `-Wall`.
+- `python3 -B tests/test_failures.py`: **18 passed**, 3.955 seconds, exit 0;
+  no build warnings. Artifacts: `/tmp/map-pending-tests-zxbd7lit`.
+- Manual denial checks (not covered by the suite), manager with no workers:
+  map requesting 1 worker printed `Manager denied the worker reservation.` and
+  exited 2; map requesting 2000 workers exited 2 and the manager logged
+  `Reservation rejected ... worker count 2000 is outside 1..1024.`
+- `git diff --check`: passed.
+
+Limitation: `client_node/Makefile` lists the header dependencies under a dead
+`mgfs.o` target, so an incremental `make` does not rebuild `map.o` when
+`manager.h` or `worker.h` change. Clean builds (as the suite does) are correct.
+
+
+## Makefile header dependencies — 2026-11-10
+
+Problem: header dependencies were hand-written and incomplete. In
+`client_node/Makefile` they sat under a dead `mgfs.o` target, so editing
+`manager.h` or `worker.h` did not rebuild `map.o`. The manager Makefile also
+carried an unused `libutil` target and `-Iutil`, and the client used `-fPIC`,
+which executables do not need.
+
+Change: the three node Makefiles now share one layout. `CPPFLAGS` holds the
+include paths, `VPATH = ../common` finds shared sources, and `-MMD -MP` makes
+the compiler write a `.d` file per object listing every project header it
+includes; the Makefile includes those files. The hand-written header rules,
+`vpath %.h`, `libutil`, `-Iutil` and `-fPIC` were removed, and `clean` also
+deletes the `.d` files. The root Makefile was converted from CRLF to LF line
+endings. `.gitignore` now ignores `*.o`, `*.d` and the built node binaries
+plus `programas/swap_case` (the tracked `programas/multigrep` is unaffected).
+
+Executed checks:
+
+- `make clean && make` from the root: all three nodes build, **no warnings**.
+- Incremental rebuilds after `touch` (objects recompiled, all relinked):
+  `manager.h` → manager.o, worker.o, map.o; `worker.h` → worker.o, map.o;
+  `common.h` → every object that includes it in all three nodes;
+  `common_cln.h` → worker.o, map.o (the supplied `common_cln.c` does not
+  include its own header, so its object correctly stays). A second `make`
+  compiles nothing.
+- `python3 -B tests/test_failures.py`: **18 passed**, 3.865 seconds, exit 0;
+  no build warnings. Artifacts: `/tmp/map-pending-tests-0kpvnbc2`.
+- `git diff --check`: passed.
+
+This resolves the Makefile limitation noted at the end of increment 3.

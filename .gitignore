@@ -1,2 +1,10 @@
 /docs/
 .idea/
+
+# Build outputs
+*.o
+*.d
+manager_node/manager
+worker_node/worker
+client_node/map
+programas/swap_case
