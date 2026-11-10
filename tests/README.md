@@ -228,3 +228,59 @@ Executed checks:
 - `python3 -B tests/test_failures.py`: **18 passed**, 3.995 seconds, exit 0;
   no warnings in build.log. Artifacts: `/tmp/map-pending-tests-dz28elmk`.
 - `git diff --check`: passed.
+
+
+## Refactoring increment 2: map main as high-level flow — 2026-11-09
+
+Structural refactoring of `client_node/map.c` only; no behavior, protocol, CLI,
+or runtime message changed (messages keep their text and relative order).
+`main` went from about 210 to 73 lines and now reads as: parse arguments,
+collect inputs, request the reservation, build the job state, dispatch initial
+tasks, run until all tasks are confirmed, tear down. Extracted functions:
+
+- `dispatch_initial_tasks` and `start_initial_task` (INITIAL TASK DISPATCH).
+- `run_until_all_tasks_confirmed`, `handle_ready_workers`,
+  `handle_worker_response` and `recover_disconnected_worker`
+  (TASK CONFIRMATION AND REASSIGNMENT, which also holds
+  `dispatch_available_workers`).
+- `close_all_workers` and `worker_is_connected`, replacing the repeated
+  teardown loop and the repeated AVAILABLE/BUSY state test.
+
+Also removed the `worker_capacity`, `input_file` and `reserved_worker_count`
+aliases and the banners that wrapped single declarations or one `printf`,
+replaced the mixed 85/68-asterisk banner with a standard section, renamed the
+WORKER EXECUTION TRACKING section to WORKER STATE TRACKING, moved the
+descriptor-reuse comment to the function that enforces it, and rewrote two
+comments that referred to earlier code instead of current reasons.
+`worker_complete_info` keeps its name by the author's decision.
+
+Executed checks:
+
+- `make -C client_node`: clean build, **no warnings** with `-Wall`.
+- `python3 -B tests/test_failures.py`: **18 passed**, 3.797 seconds, exit 0;
+  no warnings in build.log. Artifacts: `/tmp/map-pending-tests-_df1fdka`.
+- `git diff --check`: passed.
+
+Follow-up within increment 2, requested by the author for clarity:
+
+- The spare-worker branch of `dispatch_initial_tasks` now has a comment
+  explaining why the loop continues instead of stopping.
+- Runtime message changed from `Reserved worker N retained without connecting
+  for recovery.` to `Reserved worker N not connected: all input tasks are
+  already assigned. Kept as a spare to recover a failed task if no connected
+  worker is free.` No test asserted the old text.
+- `python3 -B tests/test_failures.py`: **18 passed**, 4.055 seconds, exit 0;
+  no build warnings. The new message appears in the map logs of the
+  unused-reservation scenarios. Artifacts: `/tmp/map-pending-tests-qudg17hx`.
+
+Second follow-up within increment 2, requested by the author for clarity:
+
+- `dispatch_available_workers` no longer checks `pending_tasks.count == 0`
+  before trying an unused reservation. The check never changed behavior: a
+  record stays `WORKER_RESERVED` only once every input task is assigned, and
+  the unassigned count never grows, so with unassigned work and no pending work
+  no spare exists and `connect_next_reserved_worker` returns 0 without logging.
+  The invariant is now stated in a comment instead of being implicit, and the
+  function header says spares are tried when no connected worker is idle.
+- `python3 -B tests/test_failures.py`: **18 passed**, 3.847 seconds, exit 0;
+  no build warnings. Artifacts: `/tmp/map-pending-tests-en5fagom`.
