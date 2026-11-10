@@ -1,3 +1,7 @@
+// Manager node: keeps the registry of available workers and lends them to map
+// clients. Every connection is served by its own detached thread and carries
+// exactly one request: a worker registration or a worker reservation.
+
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <pthread.h>
@@ -12,33 +16,20 @@
 #include "manager.h"
 #include "srv_addr_arr.h"
 
-// ************************ PER-CONNECTION THREAD CONTEXT
-// Each thread owns its context and socket. The registry is borrowed and shared
-// for the manager's lifetime; its API synchronizes registry operations internally.
-typedef struct connection_context {
-    int client_socket;
-    struct sockaddr_in client_address;
-    srv_addr_arr *worker_registry;
-} connection_context;
-// ******************************************************************************************
-
-// ************************ ADDRESS FORMATTING
 // Write a dotted IPv4 address into the caller's buffer, or "unknown" on failure.
-// inet_ntoa would return a static buffer shared by every thread; connection
-// threads log concurrently, so each caller supplies its own storage instead.
+// inet_ntoa would return a static buffer shared by every thread, and connection
+// threads log concurrently, so each caller supplies its own storage.
 static void format_ipv4_address(struct in_addr address, char text[INET_ADDRSTRLEN]) {
     if (inet_ntop(AF_INET, &address, text, INET_ADDRSTRLEN) == NULL) {
         snprintf(text, INET_ADDRSTRLEN, "unknown");
     }
 }
-// ******************************************************************************************
 
-// ********************************************************************
-// ************* WORKER REGISTRATION
+// ---------------------------------------------------------------------------
+// Worker registration
+// ---------------------------------------------------------------------------
 
-// The caller has consumed the registration request byte and retains ownership
-// of the socket and registry. The confirmation byte is sent only after the
-// worker has been added to the registry.
+// The caller has already consumed the request byte and keeps the socket.
 static void handle_worker_registration(int worker_socket,
                                        unsigned int worker_ip_in_network_order,
                                        srv_addr_arr *worker_registry) {
@@ -48,8 +39,8 @@ static void handle_worker_registration(int worker_socket,
     printf("[MANAGER] Registration requested by worker at %s; waiting for its task port.\n",
            worker_ip);
 
-    // The connection supplies the IP, but the worker announces its task server
-    // port separately. The registry requires both values in network byte order.
+    // The IP comes from the connection itself, but the port the worker listens
+    // on for tasks is not the one it connected from, so the worker sends it.
     unsigned short worker_port_in_network_order;
     ssize_t received_bytes = receive_all(worker_socket, &worker_port_in_network_order,
                                         sizeof(worker_port_in_network_order));
@@ -82,8 +73,8 @@ static void handle_worker_registration(int worker_socket,
     printf("[MANAGER] Worker registered at %s:%u; sending confirmation.\n",
            worker_ip, (unsigned int) ntohs(worker_port_in_network_order));
 
-    // Registration precedes confirmation. If sending fails, the entry remains:
-    // the supplied registry API has no operation to remove a registered worker.
+    // If this send fails the worker stays registered anyway: the supplied
+    // registry API has no operation to remove an entry.
     const char registration_confirmation = MANAGER_REGISTRATION_CONFIRMED;
     if (send_all(worker_socket, &registration_confirmation,
                  sizeof(registration_confirmation)) < 0) {
@@ -94,14 +85,15 @@ static void handle_worker_registration(int worker_socket,
            worker_ip, (unsigned int) ntohs(worker_port_in_network_order));
 }
 
-// ************* END OF WORKER REGISTRATION
-// ********************************************************************
+// ---------------------------------------------------------------------------
+// Worker reservation
+//
+// A map client asks for N workers, receives their task endpoints and keeps the
+// connection open while its job runs. The workers stay reserved until that
+// connection closes, and are then released for other clients.
+// ---------------------------------------------------------------------------
 
-// ********************************************************************
-// ************* RESERVED WORKER ADDRESSES
-
-// Deny or abort a reservation. The map client stops reading at this marker,
-// which takes the place of a worker IP; no port follows it.
+// The denial marker takes the place of a worker IP; no port follows it.
 static void send_reservation_denial(int client_socket) {
     const unsigned int denial_marker = MANAGER_RESERVATION_DENIED;
     if (send_all(client_socket, &denial_marker, sizeof(denial_marker)) < 0) {
@@ -109,8 +101,8 @@ static void send_reservation_denial(int client_socket) {
     }
 }
 
-// Addresses are already in network byte order, as the registry stores them.
-// The client expects an IP before each port.
+// Send an IP and a port per reserved worker, both already in network byte
+// order as the registry stores them. Return 0 after the last endpoint, or -1.
 static int send_reserved_worker_addresses(int client_socket,
                                          const srv_addr_arr *worker_registry,
                                          int worker_count,
@@ -124,7 +116,8 @@ static int send_reserved_worker_addresses(int client_socket,
                              &worker_port_in_network_order) < 0) {
             fprintf(stderr, "[MANAGER] Cannot read address for worker %d (client socket %d).\n",
                     worker_id, client_socket);
-            // The denial ends the reply; the caller releases the entire reservation.
+            // Endpoints may already have been sent; the denial tells the client
+            // to discard the whole reply.
             send_reservation_denial(client_socket);
             return -1;
         }
@@ -145,14 +138,10 @@ static int send_reserved_worker_addresses(int client_socket,
     return 0;
 }
 
-// ************* END OF RESERVED WORKER ADDRESSES
-// ********************************************************************
-
-// ************************ WAITING FOR THE RESERVATION OWNER
+// Block until the client closes the connection, which marks the end of its job.
+// Stray data is not treated as a completion signal. Reading one byte at a time
+// keeps receive_all from waiting for more data than the client sends.
 static void wait_for_reservation_owner(int client_socket) {
-    // The client keeps this connection open for the lifetime of its job.
-    // Unexpected data is not a completion signal; only connection termination
-    // ends ownership. Read one byte at a time so receive_all only retries EINTR.
     printf("[MANAGER] Reservation held for client socket %d; waiting for job end.\n",
            client_socket);
     while (1) {
@@ -172,15 +161,13 @@ static void wait_for_reservation_owner(int client_socket) {
                 client_socket);
     }
 }
-// ******************************************************************************************
 
-// ************************ RELEASING RESERVED WORKERS
+// Releasing changes availability, not registration: the workers can be
+// reserved again by later clients.
 static void release_reserved_workers(int client_socket,
                                      srv_addr_arr *worker_registry,
                                      int worker_count,
                                      const int *reserved_worker_ids) {
-    // Release changes availability, not registration: later clients can reserve
-    // these workers again. The caller owns the array of registry identifiers.
     if (srv_addr_arr_free(worker_registry, worker_count, reserved_worker_ids) < 0) {
         fprintf(stderr, "[MANAGER] Failed to release %d workers for client socket %d.\n",
                 worker_count, client_socket);
@@ -189,16 +176,9 @@ static void release_reserved_workers(int client_socket,
     printf("[MANAGER] Released %d workers for client socket %d; available for new reservations.\n",
            worker_count, client_socket);
 }
-// ******************************************************************************************
 
-// ********************************************************************
-// ************* WORKER RESERVATION LIFECYCLE
-
-// The caller has consumed the reservation request byte and owns the connection.
-// Unlike registration, a successful reservation remains associated with this
-// connection until the client's job ends.
+// The caller has already consumed the request byte and keeps the socket.
 static void handle_worker_reservation(int client_socket, srv_addr_arr *worker_registry) {
-    // The reservation count is a 32-bit field in network byte order.
     uint32_t worker_count_in_network_order;
     ssize_t received_bytes = receive_all(client_socket, &worker_count_in_network_order,
                                         sizeof(worker_count_in_network_order));
@@ -207,9 +187,8 @@ static void handle_worker_reservation(int client_socket, srv_addr_arr *worker_re
                 client_socket, received_bytes);
         return;
     }
-    // Allow ample capacity while bounding the per-request VLA to 1024 * sizeof(int)
-    // bytes (4 KiB on the current platform). This is a local resource policy, not
-    // a TCP limit or a guarantee that workers are available.
+
+    // A local policy that bounds the identifier array below to 4 KiB of stack.
     const uint32_t maximum_worker_count = 1024;
     uint32_t decoded_worker_count = ntohl(worker_count_in_network_order);
     // Validate before narrowing to int: negative wire values decode above the limit.
@@ -234,8 +213,8 @@ static void handle_worker_reservation(int client_socket, srv_addr_arr *worker_re
     printf("[MANAGER] Reserved %d workers for client socket %d.\n",
            requested_worker_count, client_socket);
 
-    // Hold the reservation only after sending every endpoint successfully.
-    // Lookup or send failure still requires releasing all reserved workers.
+    // Hold the workers only if the client received every endpoint; release
+    // them in every case once the reservation is over.
     if (send_reserved_worker_addresses(client_socket, worker_registry,
                                        requested_worker_count, reserved_worker_ids) == 0) {
         wait_for_reservation_owner(client_socket);
@@ -244,14 +223,20 @@ static void handle_worker_reservation(int client_socket, srv_addr_arr *worker_re
                              requested_worker_count, reserved_worker_ids);
 }
 
-// ************* END OF WORKER RESERVATION LIFECYCLE
-// ********************************************************************
+// ---------------------------------------------------------------------------
+// Client connections
+// ---------------------------------------------------------------------------
 
-// ********************************************************************
-// ************* CONNECTION REQUEST DISPATCH
+// Each thread owns its context and socket. The registry is shared by every
+// thread for the manager's lifetime; its API synchronizes access internally.
+typedef struct connection_context {
+    int client_socket;
+    struct sockaddr_in client_address;
+    srv_addr_arr *worker_registry;
+} connection_context;
 
-// One connection carries one request. Registration finishes immediately, while
-// reservation keeps this thread occupied until the client's job ends.
+// Thread entry point. Registration finishes immediately, while a reservation
+// keeps this thread busy until the client's job ends.
 static void *handle_client_connection(void *argument) {
     connection_context *connection = argument;
     char request_type;
@@ -286,7 +271,6 @@ static void *handle_client_connection(void *argument) {
             break;
     }
 
-    // Both service helpers borrow the connection; the handler owns its cleanup.
     close(connection->client_socket);
     free(connection);
     if (request_type == MANAGER_REQUEST_WORKER_REGISTRATION) {
@@ -297,17 +281,12 @@ static void *handle_client_connection(void *argument) {
     return NULL;
 }
 
-// ************* END OF CONNECTION REQUEST DISPATCH
-// ********************************************************************
-
-// ************************ STARTING A CONNECTION THREAD
+// Hand the accepted socket to a new thread. Once the thread starts, it owns the
+// socket and the context; if starting it fails, both are released here.
 static void start_connection_thread(int client_socket,
                                     const struct sockaddr_in *client_address,
                                     srv_addr_arr *worker_registry,
                                     const pthread_attr_t *thread_attributes) {
-    // Copy the address: accept() reuses its local storage on the next iteration.
-    // On successful thread creation, ownership of the context and socket passes
-    // to the handler. Until then, this function owns both resources.
     connection_context *connection = malloc(sizeof(*connection));
     if (connection == NULL) {
         perror("[MANAGER] Failed to allocate connection context");
@@ -315,6 +294,7 @@ static void start_connection_thread(int client_socket,
         return;
     }
     connection->client_socket = client_socket;
+    // Copy the address: the accept loop reuses its storage for the next client.
     connection->client_address = *client_address;
     connection->worker_registry = worker_registry;
 
@@ -322,22 +302,18 @@ static void start_connection_thread(int client_socket,
     int thread_error = pthread_create(&connection_thread, thread_attributes,
                                       handle_client_connection, connection);
     if (thread_error != 0) {
-        // pthread_create returns its error code directly, without setting errno.
+        // pthread functions return their error code instead of setting errno.
         fprintf(stderr, "[MANAGER] Failed to create connection thread for client socket %d: %s.\n",
                 client_socket, strerror(thread_error));
         close(client_socket);
         free(connection);
-        return;
     }
 }
-// ******************************************************************************************
 
-// ************************ CONFIGURING DETACHED THREADS
-// Return 0 with initialized detached attributes owned by the caller, or -1.
-// Failed initialization must not be followed by configuration or destruction.
+// Detached threads release their resources when they exit, so the accept loop
+// never has to join long-lived reservation threads. Return 0 with attributes
+// the caller must destroy, or -1 with nothing left to clean up.
 static int initialize_thread_attributes(pthread_attr_t *thread_attributes) {
-    // Detached threads release their runtime resources when they exit, so the
-    // accept loop does not need to join long-lived reservation threads.
     int attribute_error = pthread_attr_init(thread_attributes);
     if (attribute_error != 0) {
         fprintf(stderr, "[MANAGER] Failed to initialize thread attributes: %s.\n",
@@ -358,11 +334,8 @@ static int initialize_thread_attributes(pthread_attr_t *thread_attributes) {
     }
     return 0;
 }
-// ******************************************************************************************
 
-// ********************************************************************
-// ************* ACCEPTING CLIENT CONNECTIONS
-
+// Accept clients forever, one thread each. Return 1 only if setup or accept fails.
 static int serve_client_connections(int listening_socket, srv_addr_arr *worker_registry) {
     pthread_attr_t thread_attributes;
     if (initialize_thread_attributes(&thread_attributes) < 0) {
@@ -371,7 +344,7 @@ static int serve_client_connections(int listening_socket, srv_addr_arr *worker_r
 
     while (1) {
         struct sockaddr_in client_address;
-        // accept() writes the address length, so reset it for every connection.
+        // accept() overwrites the length, so reset it for every connection.
         socklen_t client_address_size = sizeof(client_address);
         int client_socket = accept_connection(listening_socket,
                                               (struct sockaddr *) &client_address,
@@ -394,12 +367,6 @@ static int serve_client_connections(int listening_socket, srv_addr_arr *worker_r
     }
 }
 
-// ************* END OF ACCEPTING CLIENT CONNECTIONS
-// ********************************************************************
-
-// ********************************************************************
-// ************* MAIN EXECUTION FLOW
-
 int main(int argc, char *argv[]) {
     if (argc != 2) {
         fprintf(stderr, "[MANAGER] Usage: %s port\n", argv[0]);
@@ -412,10 +379,9 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    // The registry lives until process exit, while detached threads may still be
-    // using it for active reservations.
     // TODO: Destroy the registry after coordinating service-thread shutdown. Not
-    // possible yet: the protected srv_addr_arr API provides no destructor.
+    // possible yet: the protected srv_addr_arr API provides no destructor, so the
+    // registry lives until process exit.
     srv_addr_arr *worker_registry = srv_addr_arr_create();
     if (worker_registry == NULL) {
         fprintf(stderr, "[MANAGER] Failed to create worker registry.\n");
@@ -434,6 +400,3 @@ int main(int argc, char *argv[]) {
     close(listening_socket);
     return exit_status;
 }
-
-// ************* END OF MAIN EXECUTION FLOW
-// ********************************************************************

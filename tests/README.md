@@ -504,3 +504,27 @@ Executed checks:
   each rejected with `Invalid program length N; expected 1..131072 bytes.` and
   the connection was closed.
 - `git diff --check`: passed.
+
+
+## Presentation style: manager.c — 2026-11-10
+
+First file converted to the new presentation style agreed with the author:
+a file header comment, light `// ---` banners only around groups of related
+functions, no END OF lines and no banner around `main`, and comments kept
+only for contracts, ownership and non-obvious reasons.
+
+`manager.c` now has three sections (Worker registration, Worker reservation,
+Client connections) instead of ten; `connection_context` moved into Client
+connections. Comment lines went from 84 to 55 and the file from 439 to 402
+lines. A comparison of both versions with comments, whitespace and function
+order ignored shows one difference only: a redundant `return;` at the end of
+the `pthread_create` failure branch.
+
+Executed checks:
+
+- `make` from the root: clean build, **no warnings** with `-Wall`.
+- `python3 -B tests/test_failures.py`: **18 passed**, 4.124 seconds, exit 0;
+  no build warnings. Artifacts: `/tmp/map-pending-tests-gtpv4zmd`.
+- Manual run with a manager, one worker and a one-worker map job: map exit 0;
+  the manager logged registration, reservation and release as before.
+- `git diff --check`: passed.
