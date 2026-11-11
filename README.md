@@ -13,14 +13,18 @@ frameworks or external libraries.
 
 ```mermaid
 flowchart LR
-    W1[Worker] -- "1. register task port" --> M[Manager]
-    W2[Worker] -- "1. register task port" --> M
-    MA[Master] -- "2. reserve N workers" --> M
+    W1[Worker]:::worker -- "1. register task port" --> M[Manager]:::manager
+    W2[Worker]:::worker -- "1. register task port" --> M
+    MA[Master]:::master -- "2. reserve N workers" --> M
     M -- "endpoints" --> MA
     MA -- "3. task: program + block" --> W1
     MA -- "3. task: program + block" --> W2
     W1 -- "completion byte" --> MA
     W2 -- "completion byte" --> MA
+
+    classDef master  fill:#f9d77e,stroke:#b8860b,color:#000
+    classDef worker  fill:#9fd3a8,stroke:#2e7d32,color:#000
+    classDef manager fill:#a7c7e7,stroke:#1f4e79,color:#000
 ```
 
 | Node | Role |
