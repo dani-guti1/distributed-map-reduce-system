@@ -63,11 +63,12 @@ The tests use only the standard library (`unittest`). `setUpClass` copies `commo
 
 - All identifiers, comments, runtime messages and new docs are in **English**, using `snake_case`. Migrate any remaining Spanish identifiers only when you are already changing that code. Explanations in chat can be in Spanish.
 - Prefix every runtime message with `[MANAGER]`, `[WORKER]` or `[MASTER]`. Send progress to stdout and errors to stderr. Keep useful diagnostics that show connection, reservation, assignment, completion, failure, reassignment and release. Only report success after checking the result.
-- Style: 4-space indentation, braces on the same line, `static` for internal helpers, and `main` should read as the high-level flow. Comments should explain why, along with ownership and lifetime of memory and descriptors and the error contracts. Don't narrate statements.
-- Section comment banners (counts are asterisks after `// `):
-  - Standard section: a line of 68, then `// ************* TITLE` (13), …, `// ************* END OF ...` (13), then a line of 68.
-  - Compact section: `// ************************ TITLE` (24), closed by a line of 90.
-  - Major loop/operation: three lines of 85 width with the uppercase title centered on the middle line.
+- Style: 4-space indentation, braces on the same line, `static` for internal helpers, and `main` (last in the file) should read as the high-level flow.
+- Comments (see `manager_node/manager.c` as the reference):
+  - Every `.c` starts with a short header comment stating what the node does and its role in the system.
+  - A section groups several related functions that share one responsibility. Banner: a `// ` line of 75 dashes, `// Sentence-case title`, optionally `//` plus one to four lines describing how that part works, then another dash line. No END OF lines, no banner for a single function, no banner around `main`.
+  - Function comments only when the signature does not say it all: return/error contract, ownership of memory and descriptors, preconditions.
+  - Inline comments explain why, not what: non-obvious constraints, protocol rules, workarounds. Don't restate the code, narrate idioms (EINTR retry loops, `WIFEXITED`), or refer to earlier versions of the code.
 - Mark deferred work with a specific `TODO` comment that says what remains and why. Mirror it in `tests/README.md`.
 - Put new test or verification scripts in `tests/` and record executed results in `tests/README.md`. Don't claim a test passed without running it. Don't commit binaries, `.o` files, or runtime output.
 

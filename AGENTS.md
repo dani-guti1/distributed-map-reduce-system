@@ -33,13 +33,14 @@ Follow the surrounding C style: four-space indentation, braces on the declaratio
 
 ## Code Comment Conventions
 
-Write all code comments and section titles in English. Prefer several short comments that break operations into understandable steps over long paragraphs. Explain intent, data transformations, ownership, and important conditions without narrating every statement. Use uppercase section titles and preserve code indentation. Counts below refer to asterisks, excluding the `// ` prefix:
+Write all code comments and section titles in English. `manager_node/manager.c` is the reference for the style:
 
-- Standard sections: open with a line of exactly 68 asterisks, followed by a title prefixed with 13 asterisks. Before the closing line of 68 asterisks, add a line prefixed with 13 asterisks describing the completed section, such as `END OF TASK PREPARATION`.
-- Compact sections: start with 24 asterisks followed by the descriptive title; close with a line of exactly 90 asterisks.
-- Large operations or major loops: use a three-line banner. The first and third lines contain exactly 85 asterisks; the middle line centers the uppercase title between asterisks, keeping its content 85 characters wide.
+- Every `.c` file starts with a short header comment stating what the node does and its role in the system.
+- Sections group several related functions that share one responsibility. A banner is a `// ` line of 75 dashes, a sentence-case title (`// Worker reservation`), optionally an empty `//` line plus one to four lines describing how that part works, and a closing dash line. Do not add END OF lines, banners around a single function, or a banner around `main`, which goes last.
+- Function comments state only what the signature does not: the return and error contract, ownership of memory and descriptors, and preconditions.
+- Inline comments explain why, not what: non-obvious constraints, protocol rules and workarounds. Do not restate the code, narrate common idioms such as EINTR retry loops, or refer to earlier versions of the code.
 
-Apply these formats to new or revised sections; avoid unrelated code changes when documenting existing behavior.
+Avoid unrelated code changes when documenting existing behavior.
 
 ## Testing Guidelines
 
@@ -80,8 +81,9 @@ explícitos, sin exigir conocimiento previo de su implementación.
   recursos, estados especiales y contratos del protocolo cuando sean relevantes.
   Evitar narrar instrucciones evidentes o usar comentarios para suplir nombres
   confusos. Corregir comentarios obsoletos dentro del alcance aprobado.
-- Separar visualmente responsabilidades mediante secciones claras, respetando los
-  formatos de comentarios definidos arriba, sin añadir un banner a cada instrucción.
+- Separar visualmente responsabilidades mediante secciones que agrupen varias
+  funciones relacionadas, con el formato definido arriba; nunca una sección por
+  función ni alrededor de `main`.
 - Mantener formato consistente: cuatro espacios, llaves en la misma línea,
   espacios alrededor de operadores y bloques de control legibles. Evitar acumular
   comprobación, diagnóstico, limpieza y retorno en una sola línea.
