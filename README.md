@@ -67,22 +67,22 @@ sequenceDiagram
     participant MA as Master
     participant W3 as Worker 3
 
-    Note over MA: job divided: [t1, t2, t3, t4]
+    Note over MA: input tasks: [t1, t2, t3, t4]
     MA->>W1: task 1
     MA->>W2: task 2
     MA->>W3: task 3
     Note over W3: crashes mid-task
     W3--xMA: connection closed, no completion byte
-    Note over MA: pending FIFO: [t3], job divided: [t4]
+    Note over MA: pending FIFO: [t3], input tasks: [t4]
     W2->>MA: task 2 completed
     Note over MA: idle FIFO: [W2]
     Note over MA: pending tasks go before new input
     MA->>W2: task 3 (retry)
     Note over MA: pending FIFO: [], idle FIFO: []
     W1->>MA: task 1 completed
-    Note over MA: idle FIFO: [W1], job divided: [t4]
+    Note over MA: idle FIFO: [W1], input tasks: [t4]
     MA->>W1: task 4 (new input)
-    Note over MA: idle FIFO: [], job divided: []
+    Note over MA: idle FIFO: [], input tasks: []
     W2->>MA: task 3 completed
     W1->>MA: task 4 completed
     Note over MA: all tasks confirmed, exit 0
