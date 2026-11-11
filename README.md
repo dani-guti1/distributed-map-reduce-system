@@ -53,26 +53,34 @@ reachable:
 - **Clear outcome.** The master exits with `0` when every block is confirmed,
   and with `3` when unfinished work is left with no worker to run it.
 
-The diagram below shows a job of three tasks on two workers, where one worker
+The diagram below shows a job of four tasks on three workers, where one worker
 crashes in the middle of its task:
 
 ```mermaid
 sequenceDiagram
     participant W1 as Worker 1
-    participant MA as Master
     participant W2 as Worker 2
+    participant MA as Master
+    participant W3 as Worker 3
 
+    Note over MA: job divided: [t1, t2, t3, t4]
     MA->>W1: task 1
     MA->>W2: task 2
-    Note over W1: crashes
-    W1--xMA: connection closed, no completion byte
-    Note over MA: task 1 joins the pending FIFO
+    MA->>W3: task 3
+    Note over W3: crashes mid-task
+    W3--xMA: connection closed, no completion byte
+    Note over MA: pending FIFO: [t3], job divided: [t4]
     W2->>MA: task 2 completed
+    Note over MA: idle FIFO: [W2]
     Note over MA: pending tasks go before new input
-    MA->>W2: task 1 (retry)
-    W2->>MA: task 1 completed
-    MA->>W2: task 3
+    MA->>W2: task 3 (retry)
+    Note over MA: pending FIFO: [], idle FIFO: []
+    W1->>MA: task 1 completed
+    Note over MA: idle FIFO: [W1], job divided: [t4]
+    MA->>W1: task 4 (new input)
+    Note over MA: idle FIFO: [], job divided: []
     W2->>MA: task 3 completed
+    W1->>MA: task 4 completed
     Note over MA: all tasks confirmed, exit 0
 ```
 
