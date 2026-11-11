@@ -53,6 +53,29 @@ reachable:
 - **Clear outcome.** The master exits with `0` when every block is confirmed,
   and with `3` when unfinished work is left with no worker to run it.
 
+The diagram below shows a job of three tasks on two workers, where one worker
+crashes in the middle of its task:
+
+```mermaid
+sequenceDiagram
+    participant W1 as Worker 1
+    participant MA as Master
+    participant W2 as Worker 2
+
+    MA->>W1: task 1
+    MA->>W2: task 2
+    Note over W1: crashes
+    W1--xMA: connection closed, no completion byte
+    Note over MA: task 1 joins the pending FIFO
+    W2->>MA: task 2 completed
+    Note over MA: pending tasks go before new input
+    MA->>W2: task 1 (retry)
+    W2->>MA: task 1 completed
+    MA->>W2: task 3
+    W2->>MA: task 3 completed
+    Note over MA: all tasks confirmed, exit 0
+```
+
 Workers can be told to crash on purpose (see below), which is how the recovery
 paths are exercised with real processes.
 
