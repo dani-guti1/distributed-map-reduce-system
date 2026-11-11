@@ -62,7 +62,7 @@ Requires Linux (or WSL), GCC and GNU Make.
 
 ```sh
 make                 # builds manager_node/manager, worker_node/worker, master_node/master
-make -C programas    # builds the example processing programs
+make -C programs     # builds the example processing programs
 make clean
 ```
 
@@ -82,8 +82,8 @@ Start each process in its own terminal, from the repository root.
 ./worker_node/worker localhost 12345
 
 # 3. Master: 2 workers, 8-byte blocks, swap the case of every block
-mkdir -p output
-./master_node/master localhost 12345 2 8 entrada/abecedario.txt output programas/swap_case.py
+mkdir -p results
+./master_node/master localhost 12345 2 8 input/abecedario.txt results programs/swap_case.py
 ```
 
 Master arguments:
@@ -101,7 +101,7 @@ master manager_host manager_port worker_count block_size input_path output_direc
   that contain "la" or "el", in 512 KiB blocks:
 
   ```sh
-  ./master_node/master localhost 12345 2 524288 entrada/el_quijote.txt output programas/multigrep la el
+  ./master_node/master localhost 12345 2 524288 input/el_quijote.txt results programs/multigrep la el
   ```
 
 Master exit codes: `0` success; `1` invalid arguments, unreachable manager or
@@ -156,8 +156,9 @@ manager_node/   manager, worker registry (srv_addr_arr), manager protocol header
 worker_node/    worker and task protocol header
 master_node/    master
 common/         socket helpers and send_all / receive_all
-programas/      example processing programs
-entrada/        sample inputs
+programs/       example processing programs
+input/          sample inputs
+output/         expected output of the sample inputs, for comparison
 tests/          integration tests and validation record
 ```
 
@@ -174,6 +175,6 @@ tests/          integration tests and validation record
 
 This project started as an assignment for a university Distributed Systems
 course. The course supplied the worker registry (`srv_addr_arr`), the socket
-creation helpers in `common/`, the example programs in `programas/` and the
-networking examples in `ejemplos_sockets/`. The manager, worker and master,
+creation helpers in `common/`, the example programs in `programs/` and the
+networking examples in `socket_examples/`. The manager, worker and master,
 the fault-tolerance logic and the test suite are my own work.

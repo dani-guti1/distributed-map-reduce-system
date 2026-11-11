@@ -14,7 +14,7 @@ Requires Python 3 (standard library only), GCC/cc, GNU Make, GNU coreutils
 The suite copies `common/` sources and headers, plus the C sources, headers, and
 Makefiles of each module, into a fresh `/tmp/map-pending-tests-*` directory and
 runs `make clean` and `make all` for manager_node, worker_node, master_node, and
-programas there. The node Makefiles locate `common/` through `VPATH = ../common`.
+programs there. The node Makefiles locate `common/` through `VPATH = ../common`.
 Existing repository binaries are neither reused nor modified. Logs, generated
 input, output, and binaries remain under that temporary directory for inspection.
 The suite prints its artifact path. These artifacts may later be removed by the
@@ -618,4 +618,52 @@ Executed checks:
 - `make` from the root: clean build, **no warnings** with `-Wall`.
 - `python3 -B tests/test_failures.py`: **18 passed**, 4.092 seconds, exit 0;
   no build warnings. Artifacts: `/tmp/map-pending-tests-37rqgdk3`.
+- `git diff --check`: passed.
+
+
+## Rename: Spanish directory names → English — 2026-11-11
+
+Directories renamed with `git mv` (entries above keep the old paths as a
+historical record):
+
+| Before | After |
+| --- | --- |
+| `entrada/` | `input/` |
+| `entrada/pruebas_directorio/` | `input/directory_test/` |
+| `entrada/pruebas_directorio/ignorar/` | `input/directory_test/ignored/` |
+| `salida/` | `sample_output/` |
+| `salida/salida_prueba_directorio/` | `sample_output/directory_test/` |
+| `programas/` | `programs/` |
+| `ejemplos_sockets/` | `socket_examples/` |
+
+`salida/` became `sample_output/` rather than `output/` because README.md and
+AGENTS.md use `output/` as the fresh directory for new runs. File names inside
+the directories were not changed. References were updated in README.md,
+AGENTS.md, CLAUDE.md, `.gitignore`, `tests/test_failures.py` (module list) and
+the description at the top of this file.
+
+Executed checks:
+
+- `make` and `make -C programs`: clean builds, no warnings. The rebuilt
+  `programs/multigrep` is identical to the tracked binary.
+- `sample_output/` matches fresh runs byte for byte: `input/abecedario.txt`
+  with `programs/swap_case.py` and 8-byte blocks; `input/el_quijote.txt` with
+  `programs/multigrep la el` and 524288-byte blocks; `input/directory_test`
+  with `programs/swap_case.py` and 8-byte blocks (the empty file and the
+  `ignored/` subdirectory produce no output).
+- `python3 -B tests/test_failures.py`: **18 passed**, 3.891 seconds, exit 0;
+  no build warnings. Artifacts: `/tmp/map-pending-tests-7atmv_cs`.
+- `git diff --check`: passed.
+
+Follow-up the same day, requested by the author: `sample_output/` was renamed
+to `output/` (so `salida/` → `output/` and `salida/salida_prueba_directorio/`
+→ `output/directory_test/`). Since `output/` now holds the reference results,
+the run examples in README.md, AGENTS.md and CLAUDE.md write to `results/`
+instead, and `.gitignore` ignores `results/`.
+
+- Running the README commands from the repository root wrote `results/`, whose
+  blocks for `abecedario.txt` and `el_quijote.txt` match `output/` byte for
+  byte; `git status` did not list `results/`.
+- `python3 -B tests/test_failures.py`: **18 passed**, 3.999 seconds, exit 0;
+  no build warnings. Artifacts: `/tmp/map-pending-tests-pcxwxrr4`.
 - `git diff --check`: passed.

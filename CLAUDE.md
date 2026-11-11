@@ -11,8 +11,8 @@ C/POSIX distributed master-worker system that runs the map phase of a job (unive
 Linux/WSL, GCC, GNU Make, pthreads. From the repo root:
 
 ```sh
-make                      # builds manager_node, worker_node, master_node (not programas)
-make -C programas         # example processing programs (swap_case, multigrep)
+make                      # builds manager_node, worker_node, master_node (not programs)
+make -C programs          # example processing programs (swap_case, multigrep)
 make clean
 ```
 
@@ -24,7 +24,7 @@ Manual smoke test (separate terminals, run from the repo root):
 ./manager_node/manager 12345
 ./worker_node/worker localhost 12345 [requests_until_failure]
 ./master_node/master localhost 12345 <num_workers> <block_size> <input_file_or_dir> <output_dir> <program> [args...]
-# e.g. ./master_node/master localhost 12345 2 8 entrada/abecedario.txt salida programas/swap_case.py
+# e.g. ./master_node/master localhost 12345 2 8 input/abecedario.txt results programs/swap_case.py
 ```
 
 Start at least `num_workers` workers before running the master. The optional worker argument simulates a crash: the worker `exit(1)`s on its Nth complete request, and `0` makes it unreachable (it exits before `accept`).
@@ -57,7 +57,7 @@ The tests use only the standard library (`unittest`). `setUpClass` copies `commo
 - All readiness events in a `select` batch are processed before any new connection is opened, because a new connection can reuse a descriptor number.
 - Exit codes: 0 success, 1 argument/input/reservation-request error, 2 reservation reply failure, 3 work left unfinished with no workers left.
 
-`common/` holds `common_srv`/`common_cln` (socket creation helpers, supplied) and `common.c` (`send_all`, `receive_all`, `parse_port`, which have documented error contracts in `common.h`). `ejemplos_sockets/` contains standalone course examples that the system doesn't use.
+`common/` holds `common_srv`/`common_cln` (socket creation helpers, supplied) and `common.c` (`send_all`, `receive_all`, `parse_port`, which have documented error contracts in `common.h`). `socket_examples/` contains standalone course examples that the system doesn't use.
 
 ## Conventions
 

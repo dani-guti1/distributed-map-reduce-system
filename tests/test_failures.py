@@ -29,7 +29,7 @@ class PendingTaskTests(unittest.TestCase):
                             name for name in names
                             if not name.endswith(('.c', '.h'))])
         with (cls.artifacts / 'build.log').open('w') as log:
-            for module in ('manager_node', 'worker_node', 'master_node', 'programas'):
+            for module in ('manager_node', 'worker_node', 'master_node', 'programs'):
                 destination = cls.build / module
                 destination.mkdir()
                 for source in (ROOT / module).iterdir():

@@ -7,4 +7,7 @@
 manager_node/manager
 worker_node/worker
 master_node/master
-programas/swap_case
+programs/swap_case
+
+# Results of local runs (output/ holds the reference results)
+results/

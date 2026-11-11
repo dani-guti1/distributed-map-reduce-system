@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-This is a C/POSIX distributed map-processing system. `manager_node/` registers workers and assigns them to clients; `worker_node/` executes tasks; `master_node/master.c` (the master) partitions input and coordinates work. Shared socket helpers live in `common/`; check corresponding copies or links in node directories when changing interfaces. `programas/` contains example processing programs and scripts. `entrada/` provides sample inputs, and `salida/` contains example output chunks. `ejemplos_sockets/` holds standalone networking examples. `docs/` contains the assignment statements and description of this practical project, along with local build notes. Consult those documents for the project requirements and expected behavior.
+This is a C/POSIX distributed map-processing system. `manager_node/` registers workers and lends them to masters; `worker_node/` executes tasks; `master_node/master.c` (the master) partitions input and coordinates work. Shared socket helpers live in `common/`; the node Makefiles compile them from there through `VPATH`, so there are no copies in the node directories. Protocol constants live in `manager_node/manager.h` and `worker_node/worker.h`. `programs/` contains example processing programs and scripts. `input/` provides sample inputs, and `output/` contains their expected output blocks. `socket_examples/` holds standalone networking examples. `docs/` contains the assignment statements and description of this practical project, along with local build notes. Consult those documents for the project requirements and expected behavior.
 
 ## Build, Test, and Development Commands
 
@@ -12,20 +12,23 @@ Use Linux or WSL with GCC, GNU Make, POSIX sockets, and pthreads. From the repos
 make -C manager_node
 make -C worker_node
 make -C master_node
-make -C programas
+make -C programs
 ```
 
-These build `manager`, `worker`, `master`, and the example C programs in their respective directories. Run `make -C <directory> clean` to remove that module's build products. The root `Makefile` builds (`make`) or cleans (`make clean`) `manager_node`, `worker_node`, and `master_node`; it does not include `programas`, which must still be built with `make -C programas`.
+These build `manager`, `worker`, `master`, and the example C programs in their respective directories. Run `make -C <directory> clean` to remove that module's build products. The root `Makefile` builds (`make`) or cleans (`make clean`) `manager_node`, `worker_node`, and `master_node`; it does not include `programs`, which must still be built with `make -C programs`.
 
 For a local smoke test, run each process in a separate terminal, keeping the repository root as the working directory:
 
 ```sh
 ./manager_node/manager 12345
 ./worker_node/worker localhost 12345
-./master_node/master localhost 12345 1 26 entrada/abecedario.txt salida programas/swap_case
+mkdir -p results
+./master_node/master localhost 12345 1 26 input/abecedario.txt results programs/swap_case.py
 ```
 
-Start additional workers before increasing the client's worker-count argument.
+`programs/swap_case.py` needs no build step. Write new results to `results/` (ignored by git) rather than `output/`, which holds the reference results.
+
+Start additional workers before increasing the master's worker-count argument.
 
 ## Coding Style & Naming Conventions
 
@@ -48,73 +51,73 @@ Reusable integration tests exist in `tests/test_failures.py` using Python standa
 
 ## Commit & Pull Request Guidelines
 
-History currently contains only `primer commit`, so no established commit format exists. Use short, imperative subjects describing the affected behavior. Keep changes focused. Pull requests should explain the problem, affected components, validation commands/results, and any protocol changes; link related issues when available. Avoid incidental generated binaries, object files, or test output changes.
+No strict commit format is enforced. Use short, imperative subjects describing the affected behavior. Keep changes focused. Pull requests should explain the problem, affected components, validation commands/results, and any protocol changes; link related issues when available. Avoid incidental generated binaries, object files, or test output changes.
 
 
 ## Human-in-the-Loop Approval
 
 Before modifying repository files, review the relevant code, explain the findings, and propose the specific changes. Wait for explicit user approval before applying them. Read-only inspection may proceed without approval. An explicit request to apply a specific change authorizes that change; keep edits within the approved scope and request approval for additional fixes.
 
-## Calidad del código para portfolio profesional
+## Code Quality for a Professional Portfolio
 
-Este repositorio se publicará en GitHub como portfolio profesional. Tanto las
-refactorizaciones como los próximos avances deben priorizar a quien lee el código
-por primera vez: el flujo, las responsabilidades y los contratos deben resultar
-explícitos, sin exigir conocimiento previo de su implementación.
+This repository will be published on GitHub as a professional portfolio. Both
+refactorings and new work must prioritize a first-time reader: the flow,
+responsibilities and contracts must be explicit, without requiring prior
+knowledge of the implementation.
 
-- Usar nombres significativos y explícitos para variables, funciones y estructuras.
-  Evitar abreviaturas ambiguas, nombres genéricos y mezclas de idiomas dentro de un
-  mismo identificador. Mantener `snake_case` y un vocabulario consistente con el
-  componente; proponer los cambios de nombres existentes dentro de cada incremento.
-- Escribir funciones pequeñas con una sola responsabilidad y un nivel de
-  abstracción coherente. Extraer operaciones con sentido propio, sin imponer un
-  límite arbitrario de líneas ni fragmentar el código en envoltorios innecesarios.
-- Hacer que `main` y los manejadores principales expresen el flujo de alto nivel.
-  Separar configuración, comunicación, planificación o ejecución y liberación de
-  recursos. Usar funciones `static` para detalles internos y cabeceras para las
-  interfaces que deban compartirse.
-- Aplicar KISS: mantener una estructura clara, limpia y simple. Conservar la
-  separación actual entre cliente, manager, worker y utilidades comunes. Crear
-  nuevos módulos o abstracciones solo cuando simplifiquen una responsabilidad real.
-- Escribir comentarios en inglés que expliquen porqués, decisiones, restricciones
-  técnicas y soluciones poco intuitivas. Documentar propiedad y duración de los
-  recursos, estados especiales y contratos del protocolo cuando sean relevantes.
-  Evitar narrar instrucciones evidentes o usar comentarios para suplir nombres
-  confusos. Corregir comentarios obsoletos dentro del alcance aprobado.
-- Separar visualmente responsabilidades mediante secciones que agrupen varias
-  funciones relacionadas, con el formato definido arriba; nunca una sección por
-  función ni alrededor de `main`.
-- Mantener formato consistente: cuatro espacios, llaves en la misma línea,
-  espacios alrededor de operadores y bloques de control legibles. Evitar acumular
-  comprobación, diagnóstico, limpieza y retorno en una sola línea.
-- Hacer explícitos los contratos de error y quién libera memoria, descriptores y
-  reservas. No ocultar cambios de comportamiento dentro de una limpieza de estilo.
+- Use meaningful, explicit names for variables, functions and structures.
+  Avoid ambiguous abbreviations, generic names and mixing languages within an
+  identifier. Keep `snake_case` and a vocabulary consistent with the component;
+  propose renames of existing names within each increment.
+- Write small functions with a single responsibility and a consistent level of
+  abstraction. Extract operations that make sense on their own, without imposing
+  an arbitrary line limit or fragmenting the code into unnecessary wrappers.
+- Make `main` and the main handlers express the high-level flow. Separate
+  configuration, communication, scheduling or execution, and resource release.
+  Use `static` functions for internal details and headers for interfaces that
+  must be shared.
+- Apply KISS: keep the structure clear, clean and simple. Preserve the current
+  separation between master, manager, worker and common utilities. Create new
+  modules or abstractions only when they simplify a real responsibility.
+- Write comments in English that explain reasons, decisions, technical
+  constraints and non-intuitive solutions. Document resource ownership and
+  lifetime, special states and protocol contracts when relevant. Avoid narrating
+  obvious statements or using comments to make up for confusing names. Fix
+  outdated comments within the approved scope.
+- Separate responsibilities visually with sections that group several related
+  functions, using the format defined above; never one section per function or
+  a section around `main`.
+- Keep formatting consistent: four spaces, braces on the same line, spaces
+  around operators and readable control blocks. Avoid packing a check,
+  diagnostic, cleanup and return into a single line.
+- Make error contracts explicit, along with who releases memory, descriptors
+  and reservations. Do not hide behavior changes inside a style cleanup.
 
-## Refactorización incremental
+## Incremental Refactoring
 
-1. Antes de iniciar la refactorización, revisar el código y los enunciados de
-   `docs/`, identificar componentes, dependencias y restricciones, y presentar una
-   estructura propuesta. En cada incremento, revisar de nuevo la parte afectada.
-2. Priorizar `master_node/master.c`, `manager_node/manager.c` y `worker_node/worker.c`.
-   Cualquier cambio necesario en cabeceras, utilidades o pruebas debe figurar en
-   el alcance propuesto. Respetar las restricciones del material proporcionado,
-   en particular `srv_addr_arr.c` y `srv_addr_arr.h`.
-3. Explicar los hallazgos, los archivos y responsabilidades afectados, los cambios
-   concretos y cómo se comprobarán. Esperar confirmación u órdenes explícitas del
-   usuario antes de aplicar cada incremento; la aprobación de uno no autoriza el
-   siguiente.
-4. Mantener cada incremento pequeño y revisable. Preservar comportamiento,
-   protocolo, argumentos y resultados durante una refactorización estructural.
-   Presentar errores detectados y funcionalidades pendientes por separado y pedir
-   aprobación para corregirlos o implementarlos.
-5. Verificar cada incremento de código con compilación limpia y las pruebas de
-   integración pertinentes. Revisar las pruebas existentes en `tests/` y sus
-   dependencias de mensajes de diagnóstico antes de modificar esos mensajes.
-   Informar qué se comprobó, los resultados y las limitaciones; no afirmar que una
-   prueba pasó sin ejecutarla.
-6. Al terminar un incremento, resumir el resultado y proponer el siguiente,
-   esperando la confirmación del usuario. Aplicar estos mismos criterios a toda
-   funcionalidad nueva.
+1. Before starting a refactoring, review the code and the assignment statements
+   in `docs/`, identify components, dependencies and constraints, and present a
+   proposed structure. In each increment, review the affected part again.
+2. Prioritize `master_node/master.c`, `manager_node/manager.c` and
+   `worker_node/worker.c`. Any required change to headers, utilities or tests
+   must be part of the proposed scope. Respect the restrictions on supplied
+   material, in particular `srv_addr_arr.c` and `srv_addr_arr.h`.
+3. Explain the findings, the affected files and responsibilities, the concrete
+   changes and how they will be verified. Wait for the user's confirmation or
+   explicit instructions before applying each increment; approving one does not
+   authorize the next.
+4. Keep each increment small and reviewable. Preserve behavior, protocol,
+   arguments and results during a structural refactoring. Report detected bugs
+   and pending features separately and ask for approval to fix or implement
+   them.
+5. Verify each code increment with a clean build and the relevant integration
+   tests. Review the existing tests in `tests/` and their dependencies on
+   diagnostic messages before changing those messages. Report what was checked,
+   the results and the limitations; do not claim a test passed without running
+   it.
+6. When an increment is finished, summarize the result and propose the next
+   one, waiting for the user's confirmation. Apply the same criteria to all new
+   functionality.
 
 ## English Language Policy
 
