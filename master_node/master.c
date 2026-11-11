@@ -1,3 +1,8 @@
+// Master node: splits the input into fixed-size blocks, reserves workers from
+// the manager and has each block processed by a worker. Failed workers are
+// discarded and their tasks reassigned, so the job completes while at least one
+// reserved worker remains reachable.
+
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
@@ -16,8 +21,9 @@
 #include "manager.h"
 #include "worker.h"
 
-// ********************************************************************
-// ************* COMMAND-LINE CONFIGURATION
+// ---------------------------------------------------------------------------
+// Command-line configuration
+// ---------------------------------------------------------------------------
 
 // Strings and the argument array borrow storage from argv for the whole run.
 // The configuration owns no allocations and does not require cleanup.
@@ -34,7 +40,8 @@ struct master_config {
     char **program_arguments;
 };
 
-// Optional output pointers let callers request only the properties they need.
+// Report the requested properties of path, passing NULL for any not needed.
+// Return -1 if stat fails.
 static int file_info(const char *path, int *is_regular_file, int *is_directory,
                      int *is_readable, int *is_writable, int *is_executable,
                      size_t *file_size) {
@@ -63,9 +70,8 @@ static int file_info(const char *path, int *is_regular_file, int *is_directory,
     return 0;
 }
 
-// Check that the input can be read, the output directory written and the program
-// executed, before reserving any worker. The input type is recorded before the
-// output check reuses is_directory, so the two results never mix.
+// Before reserving any worker, check that the input can be read, the output
+// directory written and the program executed.
 static int validate_job_paths(struct master_config *config) {
     int is_regular_file, is_directory, is_readable, is_writable, is_executable;
     int result = file_info(config->input_path, &is_regular_file, &is_directory,
@@ -74,6 +80,7 @@ static int validate_job_paths(struct master_config *config) {
         fprintf(stderr, "[MASTER] Invalid input path: %s.\n", config->input_path);
         return -1;
     }
+    // Stored now because the output check below reuses is_directory.
     config->input_is_directory = is_directory;
 
     result = file_info(config->output_directory, NULL, &is_directory,
@@ -124,8 +131,7 @@ static int validate_program_arguments(const struct master_config *config) {
     return 0;
 }
 
-// Return 0 for a usable configuration or -1 after reporting invalid arguments.
-// The caller must not use partially populated configuration on failure.
+// Return 0 for a usable configuration, or -1 after reporting what is invalid.
 static int parse_master_arguments(int argc, char *argv[], struct master_config *config) {
     if (argc < 8) {
         fprintf(stderr, "[MASTER] Usage: %s manager_host manager_port worker_count "
@@ -160,11 +166,13 @@ static int parse_master_arguments(int argc, char *argv[], struct master_config *
     return validate_job_paths(config);
 }
 
-// ************* END OF COMMAND-LINE CONFIGURATION
-// ********************************************************************
-
-// ********************************************************************
-// ************* INPUT COLLECTION
+// ---------------------------------------------------------------------------
+// Input files and tasks
+//
+// The input is a single file or the regular files directly inside a directory.
+// Each file is split into blocks, and every block is one task, numbered
+// globally across files in the order the files were collected.
+// ---------------------------------------------------------------------------
 
 typedef struct input_entry {
     // Owns the path; block_count is the number of tasks contributed by this file.
@@ -173,16 +181,15 @@ typedef struct input_entry {
 } input_entry;
 
 static void free_inputs(input_entry *files, size_t file_count) {
-    // Each path has its own allocation, independent of the entry array.
     for (size_t file_index = 0; file_index < file_count; file_index++) {
         free(files[file_index].path);
     }
     free(files);
 }
 
+// Append a file with its block count. Empty files contribute no tasks.
 static int add_input(input_entry **files, size_t *file_count, int *total_task_count,
                      const char *path, off_t file_size, int block_size) {
-    // Empty files generate no tasks.
     if (file_size == 0) {
         return 0;
     }
@@ -193,7 +200,7 @@ static int add_input(input_entry **files, size_t *file_count, int *total_task_co
         return -1;
     }
 
-    // The input list owns a copy, so the caller may release the original path.
+    // The list owns a copy, so the caller may release its path.
     char *path_copy = strdup(path);
     if (!path_copy) {
         return -1;
@@ -211,6 +218,8 @@ static int add_input(input_entry **files, size_t *file_count, int *total_task_co
     return 0;
 }
 
+// Build the input list. On failure the list may be partly filled; the caller
+// releases it with free_inputs.
 static int collect_inputs(const char *path, int is_directory, int block_size,
                           input_entry **files, size_t *file_count, int *total_task_count) {
     struct stat file_status;
@@ -222,7 +231,6 @@ static int collect_inputs(const char *path, int is_directory, int block_size,
                          block_size);
     }
 
-    // Inspect only immediate entries; subdirectories do not generate tasks.
     DIR *directory = opendir(path);
     if (!directory) {
         perror("[MASTER] Could not open input directory");
@@ -234,7 +242,7 @@ static int collect_inputs(const char *path, int is_directory, int block_size,
         if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) {
             continue;
         }
-        // Reserve space for the separator and terminating NUL as well.
+        // +2 for the '/' separator and the terminating NUL.
         size_t path_length = strlen(path) + strlen(entry->d_name) + 2;
         char *full_path = malloc(path_length);
         if (!full_path) {
@@ -246,7 +254,6 @@ static int collect_inputs(const char *path, int is_directory, int block_size,
             perror("[MASTER] Could not inspect input entry");
             result = -1;
         } else if (S_ISREG(file_status.st_mode) && file_status.st_size > 0) {
-            // Only readable, nonempty regular files are added.
             if (access(full_path, R_OK) < 0) {
                 perror("[MASTER] Could not access input file for reading");
                 result = -1;
@@ -255,22 +262,14 @@ static int collect_inputs(const char *path, int is_directory, int block_size,
                                    file_status.st_size, block_size);
             }
         }
-        // Added entries keep their own copy; always release this temporary path.
         free(full_path);
         if (result < 0) {
             break;
         }
     }
-    // Release the directory stream after either completion or an error.
     closedir(directory);
     return result;
 }
-
-// ************* END OF INPUT COLLECTION
-// ********************************************************************
-
-// ********************************************************************
-// ************* TASK CONSTRUCTION
 
 // Prepared task data borrows strings from configuration and the input list.
 // Those owners must remain alive until transmission finishes.
@@ -296,8 +295,7 @@ static const char *task_input(const input_entry *files, int task_index, int *blo
     return files[file_index].path;
 }
 
-// The scheduler supplies a valid global index from the collected input tasks.
-// Building a task neither advances scheduling counters nor changes the retry queue.
+// A pure lookup: building a task does not change any scheduling state.
 static struct map_task build_task(const struct master_config *config,
                                   const input_entry *files, int task_index) {
     int block_index;
@@ -314,11 +312,9 @@ static struct map_task build_task(const struct master_config *config,
     return task;
 }
 
-// ************* END OF TASK CONSTRUCTION
-// ********************************************************************
-
-// ********************************************************************
-// ************* WORKER RESERVATION AND CONNECTION
+// ---------------------------------------------------------------------------
+// Worker reservation
+// ---------------------------------------------------------------------------
 
 // Return an open manager socket after the request writes, or -1 on failure.
 // The caller must read the reply to learn whether the reservation was granted,
@@ -333,7 +329,6 @@ static int request_worker_reservation(const struct master_config *config) {
     printf("[MASTER] Requesting %d workers from manager %s:%s.\n",
            config->worker_count, config->manager_host, config->manager_port);
 
-    // The request byte is followed by a 32-bit count in network byte order.
     char reservation_identifier = MANAGER_REQUEST_WORKER_RESERVATION;
     if (send_all(manager_socket, &reservation_identifier, sizeof(reservation_identifier)) < 0) {
         perror("[MASTER] Could not send worker reservation identifier");
@@ -348,7 +343,6 @@ static int request_worker_reservation(const struct master_config *config) {
         return -1;
     }
 
-    // Transfer ownership to the caller only after both write checks succeed.
     return manager_socket;
 }
 
@@ -358,8 +352,8 @@ struct worker_endpoint {
     unsigned short port_in_network_order;
 };
 
-// Borrow the manager socket. Return 0 for one complete endpoint, or -1 for
-// denial/receive failure. The caller must not use a partially received endpoint.
+// Return 0 for one complete endpoint, or -1 if the manager denied the
+// reservation or the reply was cut short.
 static int receive_worker_endpoint(int manager_socket, struct worker_endpoint *endpoint) {
     ssize_t received_bytes = receive_all(manager_socket, &endpoint->address_in_network_order,
                                         sizeof(endpoint->address_in_network_order));
@@ -414,15 +408,11 @@ static int connect_reserved_worker(const struct worker_endpoint *endpoint,
     return worker_socket;
 }
 
-// ************* END OF WORKER RESERVATION AND CONNECTION
-// ********************************************************************
+// ---------------------------------------------------------------------------
+// Task transmission
+// ---------------------------------------------------------------------------
 
-// ********************************************************************
-// ************* TASK TRANSMISSION
-
-// The wire length includes the terminating NUL and is sent in network byte order.
-// Borrows the string and socket. Return -1 on either send failure; the caller
-// handles connection cleanup and task retries.
+// A string travels as its length, including the NUL, followed by its bytes.
 static int send_task_string(int worker_socket, const char *value, const char *field_name) {
     size_t string_length = strlen(value) + 1;
     uint32_t length_in_network_order = htonl((uint32_t) string_length);
@@ -439,10 +429,9 @@ static int send_task_string(int worker_socket, const char *value, const char *fi
     return 0;
 }
 
-// Send the supplied task fields for initial assignments, new tasks and retries.
-// The caller prepares the fields and owns task selection, socket cleanup and retries.
+// Send one task in the field order documented in worker.h. Return -1 on any
+// send failure; the caller then discards the worker and requeues the task.
 static int send_task(int worker_socket, const struct map_task *task) {
-    // Preserve the field order expected by the worker's receive_task.
     if (send_task_string(worker_socket, task->program, "program") < 0 ||
         send_task_string(worker_socket, task->input_file, "input file") < 0 ||
         send_task_string(worker_socket, task->output_directory, "output directory") < 0) {
@@ -482,11 +471,14 @@ static int send_task(int worker_socket, const struct map_task *task) {
     return 0;
 }
 
-// ************* END OF TASK TRANSMISSION
-// ********************************************************************
-
-// ********************************************************************
-// ************* JOB STATE
+// ---------------------------------------------------------------------------
+// Job state
+//
+// Failed tasks wait in a FIFO and are retried before any new input task.
+// Idle workers wait in another FIFO, in the order they became available, and
+// the longest-idle worker gets the next task. Reserved workers that were never
+// connected are kept as spares and connected only when no idle worker exists.
+// ---------------------------------------------------------------------------
 
 // Borrows main's storage. Only entries from head through count are pending.
 // Capacity stays equal to the reservation size, even as workers disconnect.
@@ -521,10 +513,9 @@ struct available_worker_queue {
     int count;
 };
 
-// Everything the scheduler needs to track one job, grouped so that dispatch,
-// recovery and teardown share a single explicit state instead of loose counters.
-// Array storage is borrowed from main and sized to the reservation. The job
-// owns the sockets of its AVAILABLE and BUSY worker records.
+// Everything the scheduler tracks for one job. Array storage is borrowed from
+// main and sized to the reservation; the job owns the sockets of its AVAILABLE
+// and BUSY worker records.
 struct map_job {
     // Records keep reservation order and stable indices, including unused endpoints.
     struct worker_complete_info *workers;
@@ -539,12 +530,6 @@ struct map_job {
     int completed_task_count;
 };
 
-// ************* END OF JOB STATE
-// ********************************************************************
-
-// ********************************************************************
-// ************* TASK SCHEDULING
-
 // Append at the tail so older failed tasks keep their retry priority.
 // Requires available capacity: each discarded worker contributes at most one
 // pending task, and the queue has one slot per originally reserved worker.
@@ -554,10 +539,8 @@ static void enqueue_pending_task(struct pending_task_queue *pending_tasks, int t
     pending_tasks->count++;
 }
 
-// Consume the oldest pending task before advancing through unassigned input.
-// Return -1 without changing counters when no task is available. This selects
-// work only: the caller builds, sends and records the assignment afterwards.
-// The worker socket is used only to identify the recipient in diagnostics.
+// Take the oldest pending task, or else the next unassigned input task.
+// Return -1 when there is none. The socket only identifies the recipient in logs.
 static int select_next_task(struct map_job *job, int worker_socket) {
     struct pending_task_queue *pending_tasks = &job->pending_tasks;
     if (pending_tasks->count > 0) {
@@ -578,12 +561,6 @@ static int select_next_task(struct map_job *job, int worker_socket) {
 
     return -1;
 }
-
-// ************* END OF TASK SCHEDULING
-// ********************************************************************
-
-// ********************************************************************
-// ************* WORKER STATE TRACKING
 
 // Only AVAILABLE and BUSY records own a socket that select can monitor.
 static int worker_is_connected(const struct worker_complete_info *worker) {
@@ -639,33 +616,6 @@ static int close_all_workers(struct map_job *job) {
     return closed_connection_count;
 }
 
-// Wait for readable sockets, which may indicate a reply or a disconnection.
-// Requires at least one connected worker with a descriptor valid for fd_set.
-// Borrows the job without modifying it. On success, ready_sockets contains
-// only readable sockets; on failure, return -1 and preserve errno.
-static int wait_for_worker_responses(const struct map_job *job, fd_set *ready_sockets) {
-    int ready_socket_count;
-    do {
-        // select modifies the set, so rebuild it before every attempt.
-        FD_ZERO(ready_sockets);
-        int highest_socket = -1;
-        for (int worker_index = 0; worker_index < job->worker_record_count; worker_index++) {
-            const struct worker_complete_info *worker = &job->workers[worker_index];
-            if (!worker_is_connected(worker)) {
-                continue;
-            }
-            // Available workers remain monitored to detect their disconnection.
-            FD_SET(worker->socket, ready_sockets);
-            if (worker->socket > highest_socket) {
-                highest_socket = worker->socket;
-            }
-        }
-        ready_socket_count = select(highest_socket + 1, ready_sockets, NULL, NULL, NULL);
-    } while (ready_socket_count < 0 && errno == EINTR);
-
-    return ready_socket_count;
-}
-
 // Try unused reservations in their original order, permanently skipping failures.
 // Return 1 after adding one connected worker to the available FIFO, or 0 when
 // all reservations have been attempted. No task is consumed by connection failure.
@@ -689,11 +639,9 @@ static int connect_next_reserved_worker(struct map_job *job) {
     return 0;
 }
 
-// ************* END OF WORKER STATE TRACKING
-// ********************************************************************
-
-// ********************************************************************
-// ************* INITIAL TASK DISPATCH
+// ---------------------------------------------------------------------------
+// Initial dispatch
+// ---------------------------------------------------------------------------
 
 // Connect a newly reserved worker and send it the next unassigned input task.
 // An unreachable worker is discarded without consuming a task. A failed send
@@ -762,12 +710,13 @@ static int dispatch_initial_tasks(const struct master_config *config, const inpu
     return 0;
 }
 
-
-// ************* END OF INITIAL TASK DISPATCH
-// ********************************************************************
-
-// ********************************************************************
-// ************* TASK CONFIRMATION AND REASSIGNMENT
+// ---------------------------------------------------------------------------
+// Task confirmation and reassignment
+//
+// The master alternates between handing work to idle workers and waiting with
+// select for replies. A completion byte frees the worker; a closed connection
+// discards it and requeues its task.
+// ---------------------------------------------------------------------------
 
 // Pair the oldest available worker with pending work before new input.
 // All completions enter the worker FIFO first, without bypassing older entries.
@@ -858,6 +807,32 @@ static int handle_ready_workers(struct map_job *job, const fd_set *ready_sockets
     return 0;
 }
 
+// Wait until a connected worker replies or disconnects; both make its socket
+// readable. Requires at least one connected worker. Return -1 with errno set
+// if select fails.
+static int wait_for_worker_responses(const struct map_job *job, fd_set *ready_sockets) {
+    int ready_socket_count;
+    do {
+        // select modifies the set, so rebuild it before every attempt.
+        FD_ZERO(ready_sockets);
+        int highest_socket = -1;
+        for (int worker_index = 0; worker_index < job->worker_record_count; worker_index++) {
+            const struct worker_complete_info *worker = &job->workers[worker_index];
+            if (!worker_is_connected(worker)) {
+                continue;
+            }
+            // Available workers remain monitored to detect their disconnection.
+            FD_SET(worker->socket, ready_sockets);
+            if (worker->socket > highest_socket) {
+                highest_socket = worker->socket;
+            }
+        }
+        ready_socket_count = select(highest_socket + 1, ready_sockets, NULL, NULL, NULL);
+    } while (ready_socket_count < 0 && errno == EINTR);
+
+    return ready_socket_count;
+}
+
 // Alternate scheduling and waiting until every task has been confirmed.
 // Return the process exit status: 0 on completion, 1 if waiting fails or a
 // worker breaks the protocol, or 3 if unfinished work has no worker left.
@@ -883,12 +858,6 @@ static int run_until_all_tasks_confirmed(const struct master_config *config,
     }
     return 0;
 }
-
-// ************* END OF TASK CONFIRMATION AND REASSIGNMENT
-// ********************************************************************
-
-// ********************************************************************
-// ************* MAIN EXECUTION FLOW
 
 int main(int argc, char *argv[]) {
     struct master_config config;
@@ -963,6 +932,3 @@ int main(int argc, char *argv[]) {
     }
     return exit_status;
 }
-
-// ************* END OF MAIN EXECUTION FLOW
-// ********************************************************************

@@ -1,3 +1,8 @@
+// Worker node: registers its task port with the manager, then serves one master
+// at a time. Each task runs the requested program on one block of an input file:
+// the block is streamed to the program's stdin and its stdout becomes the output
+// file. A completion byte tells the master the task succeeded.
+
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -18,11 +23,14 @@
 #include "manager.h"
 #include "worker.h"
 
-// ********************************************************************
-// ************* FAILURE SIMULATION
+// ---------------------------------------------------------------------------
+// Failure simulation
+//
+// An optional third argument makes the worker crash on purpose, so that the
+// master's recovery can be tested with real processes.
+// ---------------------------------------------------------------------------
 
-// Optional crash used to test the master's recovery. The countdown lives in
-// main so it continues across successive client connections.
+// The countdown lives in main so it continues across successive connections.
 struct failure_simulation {
     // -1 disables the simulation; 0 fails before accepting any client;
     // N > 0 fails on receiving the Nth complete task, before executing it.
@@ -97,15 +105,11 @@ static void simulate_failure_before_task(struct failure_simulation *simulation,
            input_file, block_index, simulation->requests_until_failure);
 }
 
-// ************* END OF FAILURE SIMULATION
-// ********************************************************************
+// ---------------------------------------------------------------------------
+// Manager registration
+// ---------------------------------------------------------------------------
 
-// ********************************************************************
-// ************* MANAGER REGISTRATION
-
-// Owns and closes the registration socket on every path after connecting.
-// The task port is already in network byte order; send it without conversion.
-// Return 0 only for the manager's confirmation byte, or -1 on registration failure.
+// Return 0 once the manager confirms the registration, or -1.
 static int register_with_manager(const char *manager_host, const char *manager_port,
                                  unsigned short task_port_in_network_order) {
     int manager_socket;
@@ -116,7 +120,6 @@ static int register_with_manager(const char *manager_host, const char *manager_p
         return -1;
     }
 
-    // Registration sends the request byte, then the task port in network byte order.
     if (send_all(manager_socket, &worker_identifier, sizeof(worker_identifier)) < 0) {
         perror("[WORKER] Could not send worker registration identifier");
         close(manager_socket);
@@ -144,7 +147,8 @@ static int register_with_manager(const char *manager_host, const char *manager_p
         close(manager_socket);
         printf("[WORKER] Registration confirmed; manager connection closed.\n");
     } else {
-        // A protocol mismatch does not set errno; hex also identifies nonprintable bytes.
+        // Not a system error, so there is no errno to report; hex also shows
+        // nonprintable bytes.
         fprintf(stderr, "[WORKER] Unexpected manager registration reply: "
                 "received byte 0x%02X; expected '%c'.\n",
                 (unsigned int) (unsigned char) registration_reply,
@@ -155,11 +159,9 @@ static int register_with_manager(const char *manager_host, const char *manager_p
     return 0;
 }
 
-// ************* END OF MANAGER REGISTRATION
-// ********************************************************************
-
-// ********************************************************************
-// ************* TASK RECEPTION
+// ---------------------------------------------------------------------------
+// Task reception
+// ---------------------------------------------------------------------------
 
 // A task owns its received strings and argument array. arguments[0] aliases program.
 struct task_request {
@@ -172,7 +174,7 @@ struct task_request {
     char **arguments;
 };
 
-// Release a complete or partially received task; the caller still owns its sockets.
+// Safe for a complete or a partially received task.
 static void free_task_request(struct task_request *task) {
     if (task->arguments != NULL) {
         // Index 0 aliases program. Unreceived argument slots are initialized to NULL.
@@ -188,7 +190,6 @@ static void free_task_request(struct task_request *task) {
 }
 
 // Return 0 after receiving the field, or -1 if the connection cannot supply it.
-// The caller retains ownership of the socket.
 static int receive_task_integer(int client_socket, int *value, const char *field_name) {
     ssize_t received_bytes = receive_all(client_socket, value, sizeof(*value));
     if (received_bytes != sizeof(*value)) {
@@ -252,7 +253,6 @@ static int receive_task_string(int client_socket, char **value, const char *fiel
     return 0;
 }
 
-// Validate numeric task fields before allocating arguments or executing a block.
 static int validate_task_values(const struct task_request *task) {
     if (task->block_size <= 0) {
         fprintf(stderr, "[WORKER] Invalid block size %d; expected a positive value.\n",
@@ -272,8 +272,9 @@ static int validate_task_values(const struct task_request *task) {
     return 0;
 }
 
-// Receive one task in the client's wire order; return 0 only when all fields arrive.
-// The handler owns the task's memory and closes the connection on failure.
+// Receive the fields in the order documented in worker.h. Return 0 only when
+// every field arrived; on failure the task may be partly filled and the caller
+// releases it with free_task_request.
 static int receive_task(int client_socket, struct task_request *task) {
     if (receive_task_string(client_socket, &task->program, "program") < 0 ||
         receive_task_string(client_socket, &task->input_file, "input file") < 0 ||
@@ -291,8 +292,8 @@ static int receive_task(int client_socket, struct task_request *task) {
         return -1;
     }
 
-    // execvp requires the program at index 0 and a NULL after the last argument.
-    // The two extra slots hold the program name and the final NULL pointer.
+    // execvp expects the program name first and a NULL after the last argument,
+    // hence the two extra slots.
     task->arguments = malloc((task->argument_count + 2) * sizeof(char *));
     if (task->arguments == NULL) {
         fprintf(stderr, "[WORKER] Could not allocate argument array for %d arguments: %s.\n",
@@ -320,11 +321,13 @@ static int receive_task(int client_socket, struct task_request *task) {
     return 0;
 }
 
-// ************* END OF TASK RECEPTION
-// ********************************************************************
-
-// ********************************************************************
-// ************* TASK EXECUTION
+// ---------------------------------------------------------------------------
+// Task execution
+//
+// The program runs in a child process whose stdin is a pipe and whose stdout is
+// the output file. The parent streams the block into the pipe and then waits
+// for the child, so a task succeeds only if both the transfer and the program do.
+// ---------------------------------------------------------------------------
 
 // Runs only in the forked child. Its stdout becomes the task output file;
 // worker diagnostics must stay on stderr after redirection.
@@ -339,8 +342,7 @@ static void run_task_program(const struct task_request *task, const char *output
         _exit(EXIT_FAILURE);
     }
     close(pipe_descriptors[1]);
-    // Execute only after both task streams are ready. _exit avoids flushing
-    // stdio buffers inherited from the parent when child preparation fails.
+    // _exit avoids flushing stdio buffers inherited from the parent.
     if (dup2(pipe_descriptors[0], STDIN_FILENO) < 0) {
         fprintf(stderr, "[WORKER] Could not redirect task input: %s.\n", strerror(errno));
         close(pipe_descriptors[0]);
@@ -441,13 +443,11 @@ static int stream_task_block_safely(const struct task_request *task,
     return transfer_result;
 }
 
-// Reap only this task's child. Return 0 for normal exit with status zero, or -1.
-// Task data is borrowed only to identify the program and block in diagnostics.
+// Reap this task's child. Return 0 only if it exited normally with status 0.
 static int wait_for_task_process(pid_t child_process, const struct task_request *task) {
     int child_status;
     pid_t wait_result;
     do {
-        // An interrupted wait has not collected the child; keep waiting for it.
         wait_result = waitpid(child_process, &child_status, 0);
     } while (wait_result < 0 && errno == EINTR);
 
@@ -457,7 +457,6 @@ static int wait_for_task_process(pid_t child_process, const struct task_request 
         return -1;
     }
 
-    // Decode the exit code only for a normal exit; signals have a separate status.
     if (WIFEXITED(child_status)) {
         int exit_status = WEXITSTATUS(child_status);
         if (exit_status == EXIT_SUCCESS) {
@@ -477,18 +476,15 @@ static int wait_for_task_process(pid_t child_process, const struct task_request 
     return -1;
 }
 
-// Borrows task data and parent sockets; only the child closes its socket copies.
-// Return 0 only after successful transfer and child exit;
-// return -1 on preparation, transfer, signal-policy or child failure.
+// Return 0 only if the whole block was streamed and the program exited with
+// status 0. The sockets are passed so that the child can close its copies.
 static int execute_task(const struct task_request *task, int listening_socket,
                         int client_socket) {
-    // Keep the original input path intact for opening the file in the parent.
     const char *input_basename = strrchr(task->input_file, '/');
     input_basename = input_basename ? input_basename + 1 : task->input_file;
-    // By design, output names use five decimal digits with leading zeros.
-    // This assumes at most 100,000 blocks per input file (indices 0..99,999).
-    // The limit is not enforced here; larger indices can truncate the output path.
-    // Suffix budget: '/', '-', five block digits, and the terminating NUL.
+    // Output files are named <input>-NNNNN. Five digits assume at most 100,000
+    // blocks per file, which is not enforced: a larger index would be truncated.
+    // The 8 extra bytes hold '/', '-', the five digits and the NUL.
     size_t output_path_length = strlen(task->output_directory) + strlen(input_basename) + 8;
     char output_path[output_path_length];
     snprintf(output_path, output_path_length, "%s/%s-%05d",
@@ -509,7 +505,7 @@ static int execute_task(const struct task_request *task, int listening_socket,
         close(pipe_descriptors[1]);
         return -1;
     }
-    if (child_process == 0) { // It's the child
+    if (child_process == 0) {
         run_task_program(task, output_path, pipe_descriptors, listening_socket, client_socket);
     }
 
@@ -528,11 +524,9 @@ static int execute_task(const struct task_request *task, int listening_socket,
     return 0;
 }
 
-// ************* END OF TASK EXECUTION
-// ********************************************************************
-
-// ********************************************************************
-// ************* CLIENT CONNECTION HANDLING
+// ---------------------------------------------------------------------------
+// Client connections
+// ---------------------------------------------------------------------------
 
 // Serve every task a client sends on one connection, until it disconnects or a
 // task fails. Borrows the listener (closed only in task children) and the
@@ -565,7 +559,6 @@ static void handle_client_connection(int listening_socket, int client_socket,
                    task.input_file, task.block_index);
         }
 
-        // The response attempt is finished; neither outcome needs the task data.
         free_task_request(&task);
     }
 
@@ -593,12 +586,6 @@ static void serve_clients(int listening_socket, struct failure_simulation *simul
         handle_client_connection(listening_socket, client_socket, simulation);
     }
 }
-
-// ************* END OF CLIENT CONNECTION HANDLING
-// ********************************************************************
-
-// ********************************************************************
-// ************* MAIN EXECUTION FLOW
 
 int main(int argc, char *argv[]) {
     if (argc != 3 && argc != 4) {
@@ -636,6 +623,3 @@ int main(int argc, char *argv[]) {
     close(listening_socket);
     return 1;
 }
-
-// ************* END OF MAIN EXECUTION FLOW
-// ********************************************************************
