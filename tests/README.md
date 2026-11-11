@@ -559,3 +559,63 @@ Executed checks:
 - Manual run with a manager, one worker and `./master_node/master` on
   `entrada/abecedario.txt`: exit 0, every message prefixed with `[MASTER]`.
 - `git diff --check`: passed.
+
+
+## Presentation style: worker.c — 2026-11-10
+
+Same style as manager.c: a file header describing the worker, `// ---`
+banners for the five existing sections (Failure simulation, Manager
+registration, Task reception, Task execution, Client connections), no END OF
+lines and no banner around `main`. The Failure simulation and Task execution
+banners carry a short description of how that part works. Comments that
+restated the code were removed (for example `// It's the child`, the EINTR and
+WIFEXITED narrations, the note before `free_task_request`); contracts,
+ownership notes and non-obvious reasons were kept and tightened.
+
+The file went from 641 to 625 lines and from 105 to 95 comment lines, while
+gaining the file header and two section descriptions. Comparing both versions
+with comments and whitespace ignored shows no code difference.
+
+Executed checks:
+
+- `make` from the root: clean build, **no warnings** with `-Wall`.
+- `python3 -B tests/test_failures.py`: **18 passed**, 3.996 seconds, exit 0;
+  no build warnings. Artifacts: `/tmp/map-pending-tests-umhivk1p`.
+- `git diff --check`: passed.
+
+
+## Presentation style: master.c and conventions — 2026-11-10
+
+Last file converted to the new presentation style. `master.c` gained a file
+header and went from ten sections to seven:
+
+- Command-line configuration (unchanged).
+- Input files and tasks: merges Input collection and Task construction, with a
+  description of how files become globally numbered block tasks.
+- Worker reservation and Task transmission (unchanged).
+- Job state: the state types plus the queue and worker-state operations,
+  merging Task scheduling and Worker state tracking, with a description of the
+  scheduling rules (pending FIFO first, longest-idle worker, spares last).
+- Initial dispatch.
+- Task confirmation and reassignment, with a description of the event loop.
+  `wait_for_worker_responses` moved here, next to the loop that calls it.
+
+`main` has no banner. Redundant comments were removed (for example before
+`closedir`, `free(full_path)`, the empty-file check and the final `return` of
+`request_worker_reservation`), and long contracts were shortened. The comments
+written at the author's request in `dispatch_initial_tasks` and
+`dispatch_available_workers`, and the author's own note in `discard_worker`,
+were kept. The file went from 968 to 934 lines. Comparing both versions with
+comments, whitespace and function order ignored shows no code difference.
+
+The comment conventions in `CLAUDE.md` and `AGENTS.md` now describe this style
+(file header, dash banners around groups of functions, no END OF lines or
+`main` banner, contract and reason comments only) instead of the asterisk
+banners.
+
+Executed checks:
+
+- `make` from the root: clean build, **no warnings** with `-Wall`.
+- `python3 -B tests/test_failures.py`: **18 passed**, 4.092 seconds, exit 0;
+  no build warnings. Artifacts: `/tmp/map-pending-tests-37rqgdk3`.
+- `git diff --check`: passed.
