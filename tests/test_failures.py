@@ -1,4 +1,5 @@
-"""Test pending-task recovery with real nodes and controlled task completion."""
+"""Test how the master recovers from worker failures, using real nodes and
+controlled task completion."""
 import collections
 import os
 from pathlib import Path
@@ -15,10 +16,10 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 
 
-class PendingTaskTests(unittest.TestCase):
+class FailureRecoveryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.artifacts = Path(tempfile.mkdtemp(prefix='map-pending-tests-'))
+        cls.artifacts = Path(tempfile.mkdtemp(prefix='master-worker-tests-'))
         print(f'Artifacts: {cls.artifacts}', flush=True)
         cls.build = cls.artifacts / 'build'
         cls.build.mkdir()
