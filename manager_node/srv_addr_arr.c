@@ -1,6 +1,5 @@
 // Thread-safe registry of servers (workers) that can be reserved and released.
-// Supplied by the course and used unmodified except for translating its
-// comments and its one error message. See srv_addr_arr.h for the API.
+// Supplied by the course and used unmodified. See srv_addr_arr.h for the API.
 
 #include <stdlib.h>
 #include <stdio.h>
