@@ -1,14 +1,13 @@
-// DEFINICIÓN DE FUNCIONALIDADES COMUNES RELACIONADAS CON UN CLIENTE DE SOCKETS.
-// INCLUYE LA DEFINICIÓN DE FUNCIONES QUE CREAN Y CONECTAN UN SOCKET.
-// USADAS EN LA PRÁCTICA POR MAP Y WORKERS.
+// Client socket helpers: create a TCP socket and connect it to a server.
+// Used by the master and the workers. Supplied by the course.
 
 #ifndef _COMMON_CLN_H
 #define _COMMON_CLN_H        1
 
-// crea socket y se conecta al servidor traduciendo previamente su nombre
+// Resolve the server name, then create a socket and connect to it.
 int create_socket_cln_by_name(const char *host, const char *port);
 
-// crea socket y se conecta al servidor a partir de IP y puerto en formato red
+// Create a socket and connect to an IP and port given in network byte order.
 int create_socket_cln_by_addr(unsigned int ip, unsigned short port);
 
 #endif // _COMMON_CLN_H

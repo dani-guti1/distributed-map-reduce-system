@@ -1,5 +1,5 @@
-// IMPLEMENTACIÓN DE FUNCIONALIDADES COMUNES RELACIONADAS CON UN SERVIDOR DE SOCKETS
-// INCLUYE LA IMPLEMENTACIÓN DE UNA FUNCIÓN QUE CREA UN SOCKET DE SERVIDOR
+// Server socket helpers. create_socket_srv was supplied by the course;
+// accept_connection was added.
 
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -8,7 +8,6 @@
 #include "common_srv.h"
 #include <errno.h>
 
-// ************************ ACCEPTING A CONNECTION WITH INTERRUPTION RETRIES
 int accept_connection(int listening_socket, struct sockaddr *client_address,
                       socklen_t *client_address_size) {
     socklen_t address_capacity = client_address_size != NULL ? *client_address_size : 0;
@@ -22,49 +21,39 @@ int accept_connection(int listening_socket, struct sockaddr *client_address,
     } while (client_socket < 0 && errno == EINTR);
     return client_socket;
 }
-// ******************************************************************************************
 
-// Inicializa el socket, le asigna un puerto y lo prepara para aceptar conexiones.
-// Tiene dos modos de operación:
-//    - Si se quiere que el SO asigne el puerto, se debe especificar
-//    un 0 en el primer parámetro obteniendo en el segundo parámetro
-//    el puerto asignado en formato de red.
-//    - Si se quiere usar un determinado puerto, se debe especificar
-//    este en el primer parámetro usando formato local, pudiendo
-//    especificar un NULL en el segundo parámetro
 int create_socket_srv(unsigned short req_port, unsigned short *alloc_port) {
     int s;
     struct sockaddr_in addr;
     unsigned int td=sizeof(addr);
     int opcion=1;
 
-    if ((s=socket(PF_INET, SOCK_STREAM, IPPROTO_TCP)) < 0) { //crea un Socket Stream sobre IPv4 con protocolo TCP
+    if ((s=socket(PF_INET, SOCK_STREAM, IPPROTO_TCP)) < 0) {
         perror("error creando socket"); return -1;
     }
 
-    // Para reutilizar puerto inmediatamente si se rearranca el servidor
-    if (setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &opcion, sizeof(opcion))<0){ 
+    // Allow reusing the port immediately when the server restarts.
+    if (setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &opcion, sizeof(opcion))<0){
         perror("error en setsockopt"); close(s); return -1;
     }
 
-    // asocia el socket al puerto especificado (si 0, SO elige el puerto)
+    // Bind to the requested port on every local address (0: the OS chooses).
     addr.sin_addr.s_addr=INADDR_ANY;
     addr.sin_port=htons(req_port);
     addr.sin_family=PF_INET;
-    if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) < 0) { // asocia el socket s a una dirección y puerto en la maquina local, para que pueda recibir conexiones o mensajes entrantes en esa dirección. (Este socket 's' debe escuchar conexiones entrantes en esta IP y Puerto)
+    if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         perror("error en bind"); close(s); return -1;
     }
 
-    // devuelve el puerto asignado, en formato de red,
-    // si lo han pedido (2º parámetro!=NULL);
-    if (alloc_port) {   
+    // Report the assigned port, in network byte order, if requested.
+    if (alloc_port) {
         if (getsockname(s, (struct sockaddr *) &addr, &td)<0) {
             perror("error en getsockname"); close(s); return -1;
         }
-        *alloc_port = addr.sin_port; // mete el puerto en formato red
+        *alloc_port = addr.sin_port;
     }
-    
-    // establece el nº máx. de conexiones pendientes de aceptar
+
+    // Up to 5 connections may wait to be accepted.
     if (listen(s, 5) < 0) {
         perror("error en listen"); close(s); return -1;
     }

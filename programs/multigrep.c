@@ -1,5 +1,5 @@
-// IMPRIME POR LA SALIDA ESTÁNDAR LAS LÍNEAS DE LA ENTRADA ESTÁNDAR
-// QUE CONTIENEN ALGUNAS DE LAS PALABRAS RECIBIDAS COMO ARGUMENTOS
+// Example processing program: print the lines of stdin that contain any of the
+// words given as arguments. Supplied by the course.
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>

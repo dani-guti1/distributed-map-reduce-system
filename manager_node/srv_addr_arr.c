@@ -1,12 +1,6 @@
-//
-// IMPLEMENTACIÓN DE UN TIPO DE DATOS QUE GESTIONA RESERVAS DE
-// SERVIDORES TAL QUE DE CADA SERVIDOR SE GUARDA SU IP Y SU PUERTO.
-//
-// DISEÑADO ESPECÍFICAMENTE PARA LA PRÁCTICA.
-// NO PUEDE MODIFICAR ESTE FICHERO.
-
-// NO TIENE QUE REVISARLO: NO ES NECESARIO QUE CONOZCA LOS DETALLES DE LA
-// IMPLEMENTACIÓN PARA USARLO. SOLO IMPORTA EL API.
+// Thread-safe registry of servers (workers) that can be reserved and released.
+// Supplied by the course and used unmodified; only its comments were
+// translated. See srv_addr_arr.h for the API.
 
 #include <stdlib.h>
 #include <stdio.h>
@@ -20,7 +14,6 @@ typedef struct srv_addr {
     unsigned short port;
 } srv_addr;
 
-// definición de tipos
 struct entry {
     int free;
     srv_addr *elem;
@@ -38,11 +31,10 @@ struct srv_addr_arr {
 };
 
 static int check_srv_addr_arr(const srv_addr_arr *a);
-    
-/* implementación de funciones de API */
 
-// Crea un array de direcciones de servidores.
-// Retorna una referencia al mismo o NULL en caso de error.
+/* API functions */
+
+// Create an empty registry. Return it, or NULL on error.
 srv_addr_arr *srv_addr_arr_create(void) {
     srv_addr_arr *a = malloc(sizeof(srv_addr_arr));
     if (!a) return NULL;
@@ -55,8 +47,7 @@ srv_addr_arr *srv_addr_arr_create(void) {
     return a;
 }
 
-// Inserta un nuevo servidor en el array.
-// Retorna su ID si OK y -1 si error.
+// Add a server. Return its ID, or -1 on error.
 int srv_addr_arr_add(srv_addr_arr *a, unsigned int ip, unsigned short port) {
     if (check_srv_addr_arr(a)) return -1;
     int res=0;
@@ -67,7 +58,7 @@ int srv_addr_arr_add(srv_addr_arr *a, unsigned int ip, unsigned short port) {
         if (!a->collection) {
 	    res=-1; a->nentries--;
 	}
-	else 
+	else
             a->length++;
     }
     if (res!=-1) {
@@ -88,8 +79,7 @@ int srv_addr_arr_add(srv_addr_arr *a, unsigned int ip, unsigned short port) {
     return res;
 }
 
-// Obtiene información (ip y puerto) del servidor dado su ID.
-// Retorna 0 si OK y -1 si error.
+// Get the IP and port of the server with this ID. Return 0, or -1 on error.
 int srv_addr_arr_get(const srv_addr_arr *a, int id, unsigned int *ip, unsigned short *port) {
     int err=0;
     if (check_srv_addr_arr(a)==-1) err=-1;
@@ -106,13 +96,12 @@ int srv_addr_arr_get(const srv_addr_arr *a, int id, unsigned int *ip, unsigned s
     }
     return err;
 }
-// Retorna el nº total de servidores en el array y -1 si error.
+// Return the total number of servers, or -1 on error.
 int srv_addr_arr_size(const srv_addr_arr *a){
     if (check_srv_addr_arr(a)) return -1;
     return a->nentries;
 }
-// Reserva el número de servidores indicado devolviendo sus ID en el parámetro
-// srv. Retorna 0 si OK y -1 si error.
+// Reserve n servers and store their IDs in srv. Return 0, or -1 on error.
 int srv_addr_arr_alloc(srv_addr_arr *a, int n, int *srv) {
     if (check_srv_addr_arr(a) || !srv) return -1;
     int err=0;
@@ -130,8 +119,7 @@ int srv_addr_arr_alloc(srv_addr_arr *a, int n, int *srv) {
     return err;
 }
 
-// Libera los servidores especificados en srv.
-// Retorna 0 si OK y -1 si error.
+// Release the n servers whose IDs are in srv. Return 0, or -1 on error.
 int srv_addr_arr_free(srv_addr_arr *a, int n, const int *srv) {
     int err=0;
     if (check_srv_addr_arr(a) || !srv) err = -1;
@@ -150,14 +138,13 @@ int srv_addr_arr_free(srv_addr_arr *a, int n, const int *srv) {
     return err;
 }
 
-// Retorna el nº de servidores no reservados y -1 si error.
+// Return the number of unreserved servers, or -1 on error.
 int srv_addr_arr_avail(const srv_addr_arr *a) {
     if (check_srv_addr_arr(a)) return -1;
     return a->nfree;
 }
 
-// Imprime lista de servidores mostrando un mensaje inicial
-// Retorna 0 si OK y -1 si error.
+// Print every server after an optional heading. Return 0, or -1 on error.
 int srv_addr_arr_print(const char* msg, srv_addr_arr *a) {
     if (check_srv_addr_arr(a)) return -1;
     if (msg) printf("%s\n", msg);
@@ -171,7 +158,7 @@ int srv_addr_arr_print(const char* msg, srv_addr_arr *a) {
     return 0;
 }
 
-// implementación de función interna
+// Internal helper: validate the registry pointer.
 static int check_srv_addr_arr(const srv_addr_arr *a){
     int res=0;
     if (a==NULL || a->magic!=MAGIC_ARR){

@@ -1,6 +1,5 @@
-// CONVIERTE MAYÚSCULAS EN MINÚSCULAS Y VICEVERSA EN LOS DATOS RECIBIDOS
-// POR LA ENTRADA ESTÁNDAR Y ESCRITOS POR LA SALIDA ESTÁNDAR
-// No válido para UTF-8
+// Example processing program: copy stdin to stdout, swapping uppercase and
+// lowercase letters. ASCII only, not valid for UTF-8. Supplied by the course.
 #include <sys/types.h>
 #include <stdio.h>
 #include <ctype.h>

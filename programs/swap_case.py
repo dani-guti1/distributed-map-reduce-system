@@ -1,6 +1,6 @@
 #!/usr/bin/python3
-# CONVIERTE MAYÚSCULAS EN MINÚSCULAS Y VICEVERSA EN LOS DATOS RECIBIDOS
-# POR LA ENTRADA ESTÁNDAR Y ESCRITOS POR LA SALIDA ESTÁNDAR
+# Example processing program: copy stdin to stdout, swapping uppercase and
+# lowercase letters. Supplied by the course.
 
 import sys
 sys.stdout.write(sys.stdin.read().swapcase())

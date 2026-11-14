@@ -1,5 +1,5 @@
-// IMPLEMENTACIÓN DE FUNCIONALIDADES COMUNES RELACIONADAS CON UN CLIENTE DE SOCKETS.
-// INCLUYE IMPLEMENTACIÓN DE FUNCIONES QUE CREAN Y CONECTAN UN SOCKET
+// Client socket helpers: create a TCP socket and connect it to a server.
+// Supplied by the course.
 
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -8,28 +8,26 @@
 #include <unistd.h>
 #include <string.h>
 
-// función común que crea socket y se conecta al servidor
+// Shared by both public functions: create a socket and connect to the server.
 static int create_socket_cln(const struct sockaddr *dir, int dirlen) {
     int s;
     if ((s=socket(PF_INET, SOCK_STREAM, IPPROTO_TCP)) < 0) {
         perror("error creando socket"); return -1;
     }
-    // realiza la conexión
     if (connect(s, dir, dirlen) < 0) {
         perror("error en connect"); close(s); return -1;
     }
     return s;
 }
-// crea socket y se conecta al servidor traduciendo previamente su nombre
+// Resolve the server name, then create a socket and connect to it.
 int create_socket_cln_by_name(const char *host, const char *port) {
-    // para indicar que solo trabaja con IPv4
+    // IPv4 only.
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;    /* solo IPv4 */
+    hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
 
     struct addrinfo *res;
-    // obtiene la dirección TCP remota
     if (getaddrinfo(host, port, &hints, &res)!=0) {
         perror("error en getaddrinfo"); return -1;
     }
@@ -37,7 +35,7 @@ int create_socket_cln_by_name(const char *host, const char *port) {
     freeaddrinfo(res);
     return s;
 }
-// crea socket y se conecta al servidor a partir de IP y puerto en formato red
+// Create a socket and connect to an IP and port given in network byte order.
 int create_socket_cln_by_addr(unsigned int ip, unsigned short port) {
     struct sockaddr_in addr = {.sin_family=AF_INET, .sin_port=port, .sin_addr={ip}};
     return create_socket_cln((struct sockaddr *)&addr, sizeof(addr));
