@@ -1,5 +1,7 @@
 # Distributed Map System
 
+  [![CI](https://github.com/dani-guti1/distributed-map-reduce-system/actions/workflows/ci.yml/badge.svg)](https://github.com/dani-guti1/distributed-map-reduce-system/actions/workflows/ci.yml)
+
 A fault-tolerant master–worker system in C that runs the **map phase** of a
 data-processing job across several machines. A master splits the input into
 fixed-size blocks, borrows workers from a central manager and has every block
@@ -93,7 +95,7 @@ paths are exercised with real processes.
 
 ## Building
 
-Requires Linux (or WSL), GCC and GNU Make.
+Requires Linux (or WSL), GCC and GNU Make. The tests also need Python 3.
 
 ```sh
 make                 # builds manager_node/manager, worker_node/worker, master_node/master
@@ -133,7 +135,7 @@ master manager_host manager_port worker_count block_size input_path output_direc
   is the block number within its file.
 - `program` reads a block on stdin and writes its result to stdout; any extra
   arguments are passed to it. For example, to keep the lines of a large file
-  that contain "la" or "el", in 512 KiB blocks:
+  that contain "la" or "el", in 512 KiB blocks (after `make -C programs`):
 
   ```sh
   ./master_node/master localhost 12345 2 524288 input/el_quijote.txt results programs/multigrep la el
@@ -166,8 +168,9 @@ order, spare workers and total failure. A gated processing program controls
 when each task finishes, so failures happen at exact, repeatable points.
 Successful runs are checked byte for byte against the expected output.
 
-`tests/README.md` documents every scenario and keeps a dated record of each
-validation run.
+`tests/README.md` explains how the suite works and lists every scenario. The
+same build, with warnings treated as errors, and the same tests run on every
+push through GitHub Actions.
 
 ## Wire protocol
 
@@ -194,7 +197,7 @@ common/         socket helpers and send_all / receive_all
 programs/       example processing programs
 input/          sample inputs
 output/         expected output of the sample inputs, for comparison
-tests/          integration tests and validation record
+tests/          integration tests
 ```
 
 ## Scope and limitations
@@ -210,6 +213,6 @@ tests/          integration tests and validation record
 
 This project started as an assignment for a university Distributed Systems
 course. The course supplied the worker registry (`srv_addr_arr`), the socket
-creation helpers in `common/`, the example programs in `programs/` and the
-networking examples in `socket_examples/`. The manager, worker and master,
+creation helpers in `common/` and the example programs in `programs/`; their
+comments were translated into English. The manager, worker and master,
 the fault-tolerance logic and the test suite are my own work.
