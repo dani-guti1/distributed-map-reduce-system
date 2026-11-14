@@ -45,7 +45,7 @@ The tests use only the standard library (`unittest`). `setUpClass` copies `commo
 - Master → manager: `'M'`, then a `uint32` worker count. The manager replies with N × (`uint32` IP, `uint16` port), or with a single `INADDR_NONE` on denial. **The master keeps this socket open for the whole job.** The manager's per-connection thread blocks until the socket closes, then releases the reservation.
 - Master → worker (one persistent connection, many tasks): program, input file, output directory (strings), block_size, block_index (index within the file), argc, then argc argument strings. The worker replies `'K'` only after the program succeeds. Closing without `'K'` is how a failure is signaled.
 
-**manager_node/manager.c**: thread-per-connection server. One request per connection. `srv_addr_arr.{c,h}` is supplied course code that provides the thread-safe registry and reservation (`srv_addr_arr_alloc`). **Do not modify `srv_addr_arr.c`/`.h`.**
+**manager_node/manager.c**: thread-per-connection server. One request per connection. `srv_addr_arr.{c,h}` is supplied course code that provides the thread-safe registry and reservation (`srv_addr_arr_alloc`). **Do not modify `srv_addr_arr.c`/`.h`** (only its comments and one error message were translated).
 
 **worker_node/worker.c**: single-threaded. It registers with the manager using an OS-chosen port, then serves one client connection at a time. Each task forks a child whose stdin is a pipe and whose stdout is the output file `<outdir>/<input_basename>-<block:%05d>`. The parent streams the block into the pipe. Diagnostics must go to stderr in the child so they don't contaminate the output.
 

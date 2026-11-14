@@ -214,5 +214,5 @@ tests/          integration tests
 This project started as an assignment for a university Distributed Systems
 course. The course supplied the worker registry (`srv_addr_arr`), the socket
 creation helpers in `common/` and the example programs in `programs/`; their
-comments were translated into English. The manager, worker and master,
+comments and messages were translated into English. The manager, worker and master,
 the fault-tolerance logic and the test suite are my own work.

@@ -12,10 +12,10 @@
 static int create_socket_cln(const struct sockaddr *dir, int dirlen) {
     int s;
     if ((s=socket(PF_INET, SOCK_STREAM, IPPROTO_TCP)) < 0) {
-        perror("error creando socket"); return -1;
+        perror("Could not create client socket"); return -1;
     }
     if (connect(s, dir, dirlen) < 0) {
-        perror("error en connect"); close(s); return -1;
+        perror("Could not connect to server"); close(s); return -1;
     }
     return s;
 }
@@ -28,8 +28,12 @@ int create_socket_cln_by_name(const char *host, const char *port) {
     hints.ai_socktype = SOCK_STREAM;
 
     struct addrinfo *res;
-    if (getaddrinfo(host, port, &hints, &res)!=0) {
-        perror("error en getaddrinfo"); return -1;
+    // getaddrinfo reports its own error code rather than setting errno.
+    int lookup_error = getaddrinfo(host, port, &hints, &res);
+    if (lookup_error != 0) {
+        fprintf(stderr, "Could not resolve server %s:%s: %s\n",
+                host, port, gai_strerror(lookup_error));
+        return -1;
     }
     int s=create_socket_cln(res->ai_addr, res->ai_addrlen);
     freeaddrinfo(res);

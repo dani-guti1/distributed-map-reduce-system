@@ -1,7 +1,7 @@
 // Thread-safe registry of servers (workers) that can be reserved and released;
 // each entry stores an IP and a port. Supplied by the course and used
-// unmodified; only its comments were translated. It has no destroy function
-// because the assignment did not require one.
+// unmodified except for translating its comments and its one error message.
+// It has no destroy function because the assignment did not require one.
 
 #ifndef _SRV_ADDR_ARR_H
 #define _SRV_ADDR_ARR_H      1
