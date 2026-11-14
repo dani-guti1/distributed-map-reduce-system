@@ -33,10 +33,10 @@ Start at least `num_workers` workers before running the master. The optional wor
 
 ```sh
 python3 -B tests/test_failures.py                                   # whole suite
-python3 -B tests/test_failures.py PendingTaskTests.test_no_failures # single test
+python3 -B tests/test_failures.py FailureRecoveryTests.test_no_failures # single test
 ```
 
-The tests use only the standard library (`unittest`). `setUpClass` copies `common/` and the `.c`/`.h`/Makefile of each module into a fresh `/tmp/map-pending-tests-*` dir and builds there. If you add a shared source directory, add it to that copy step too. It starts real nodes, uses `tests/gated_swap_case.py` as a gate-controlled processing program, and kills worker process groups to control failure timing. **Assertions parse runtime log messages**, so check the tests before changing any `[MASTER]`/`[WORKER]`/`[MANAGER]` message text. `tests/README.md` is the durable validation record: it lists scenarios, expected outcomes, and dated results of executed runs.
+The tests use only the standard library (`unittest`). `setUpClass` copies `common/` and the `.c`/`.h`/Makefile of each module into a fresh `/tmp/master-worker-tests-*` dir and builds there. If you add a shared source directory, add it to that copy step too. It starts real nodes, uses `tests/gated_swap_case.py` as a gate-controlled processing program, and kills worker process groups to control failure timing. **Assertions parse runtime log messages**, so check the tests before changing any `[MASTER]`/`[WORKER]`/`[MANAGER]` message text. `tests/README.md` documents how the suite works and lists every scenario; update it when adding or changing a test.
 ## Architecture
 
 **Wire protocol** (all integers in network byte order; strings are a `uint32` length that includes the NUL, followed by the bytes):
@@ -57,7 +57,7 @@ The tests use only the standard library (`unittest`). `setUpClass` copies `commo
 - All readiness events in a `select` batch are processed before any new connection is opened, because a new connection can reuse a descriptor number.
 - Exit codes: 0 success, 1 argument/input/reservation-request error, 2 reservation reply failure, 3 work left unfinished with no workers left.
 
-`common/` holds `common_srv`/`common_cln` (socket creation helpers, supplied) and `common.c` (`send_all`, `receive_all`, `parse_port`, which have documented error contracts in `common.h`). `socket_examples/` contains standalone course examples that the system doesn't use.
+`common/` holds `common_srv`/`common_cln` (socket creation helpers, supplied) and `common.c` (`send_all`, `receive_all`, `parse_port`, which have documented error contracts in `common.h`).
 
 ## Conventions
 
@@ -69,8 +69,8 @@ The tests use only the standard library (`unittest`). `setUpClass` copies `commo
   - A section groups several related functions that share one responsibility. Banner: a `// ` line of 75 dashes, `// Sentence-case title`, optionally `//` plus one to four lines describing how that part works, then another dash line. No END OF lines, no banner for a single function, no banner around `main`.
   - Function comments only when the signature does not say it all: return/error contract, ownership of memory and descriptors, preconditions.
   - Inline comments explain why, not what: non-obvious constraints, protocol rules, workarounds. Don't restate the code, narrate idioms (EINTR retry loops, `WIFEXITED`), or refer to earlier versions of the code.
-- Mark deferred work with a specific `TODO` comment that says what remains and why. Mirror it in `tests/README.md`.
-- Put new test or verification scripts in `tests/` and record executed results in `tests/README.md`. Don't claim a test passed without running it. Don't commit binaries, `.o` files, or runtime output.
+- Mark deferred work with a specific `TODO` comment that says what remains and why.
+- Put new test or verification scripts in `tests/`. Report what was run and its results in the conversation, not in repository files. Don't claim a test passed without running it. Don't commit binaries, `.o` files, or runtime output.
 
 ## Working agreement
 

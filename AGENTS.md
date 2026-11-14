@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-This is a C/POSIX distributed map-processing system. `manager_node/` registers workers and lends them to masters; `worker_node/` executes tasks; `master_node/master.c` (the master) partitions input and coordinates work. Shared socket helpers live in `common/`; the node Makefiles compile them from there through `VPATH`, so there are no copies in the node directories. Protocol constants live in `manager_node/manager.h` and `worker_node/worker.h`. `programs/` contains example processing programs and scripts. `input/` provides sample inputs, and `output/` contains their expected output blocks. `socket_examples/` holds standalone networking examples. `docs/` contains the assignment statements and description of this practical project, along with local build notes. Consult those documents for the project requirements and expected behavior.
+This is a C/POSIX distributed map-processing system. `manager_node/` registers workers and lends them to masters; `worker_node/` executes tasks; `master_node/master.c` (the master) partitions input and coordinates work. Shared socket helpers live in `common/`; the node Makefiles compile them from there through `VPATH`, so there are no copies in the node directories. Protocol constants live in `manager_node/manager.h` and `worker_node/worker.h`. `programs/` contains example processing programs and scripts. `input/` provides sample inputs, and `output/` contains their expected output blocks. `docs/` contains the assignment statements and description of this practical project, along with local build notes. Consult those documents for the project requirements and expected behavior.
 
 ## Build, Test, and Development Commands
 
@@ -129,20 +129,19 @@ scope, including previously refactored sections when their revision is approved.
 Preserve externally defined API names and protocol values required for compatibility.
 User-facing explanations in this chat may remain in Spanish.
 
-## Reusable Tests and Validation Records
+## Reusable Tests
 
 - Keep every new test or verification script written for this project in `tests/`
   so it can be rerun without reconstruction. Reuse existing cases rather than
   duplicating them. Do not leave the only copy of a test in a temporary directory.
-- Document prerequisites, commands, scenarios, and expected outcomes under
-  `tests/`. Record the actual results of checks performed for each increment,
-  distinguishing executed checks from proposed checks.
-- Record compiler warnings and relevant test limitations. A passing integration
-  test verifies the exercised scenario, not every failure path.
+- Keep `tests/README.md` describing prerequisites, commands and scenarios; update
+  it when tests are added or changed. Do not turn it into a log of past runs:
+  report the results of each check to the user, distinguishing executed checks
+  from proposed ones, and mention compiler warnings and test limitations. A
+  passing integration test verifies the exercised scenario, not every failure path.
 - Keep generated executables, input/output fixtures created at runtime, and raw
-  logs in isolated temporary directories; record useful artifact paths, but do not
-  rely on their persistence as the only validation record. Do not commit generated
-  build products or execution artifacts.
+  logs in isolated temporary directories. Do not commit generated build products
+  or execution artifacts.
 - When changing runtime messages, review and update affected log assertions within
   the approved scope while preserving the behavior those assertions verify.
 
@@ -165,6 +164,7 @@ User-facing explanations in this chat may remain in Spanish.
 - Prefer concise event messages over narration of individual instructions. When
   revising calls to supplied utilities that print their own output, inspect their
   formatting and modification restrictions rather than changing protected code.
+
 ## Deferred Work and TODO Markers
 
 - Mark every postponed task or known unresolved defect with `TODO` in an English
@@ -172,7 +172,6 @@ User-facing explanations in this chat may remain in Spanish.
   the constraint or dependency preventing completion. Do not leave vague markers.
 - If no code location applies, put the `TODO` in the relevant project document
   and identify the affected file, function, or component.
-- Keep a matching entry in the increment's validation record when work is deferred,
-  so its location, context, and remaining action are easy to find.
-- Remove or update a `TODO` when its work is completed. Historical validation
-  records may retain earlier results, but must link to the subsequent resolution.
+- Mention deferred work when reporting an increment, so its location, context and
+  remaining action are easy to find.
+- Remove or update a `TODO` when its work is completed.
