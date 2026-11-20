@@ -187,6 +187,29 @@ including the terminating NUL, followed by their bytes.
 The constants are defined in `manager_node/manager.h` and
 `worker_node/worker.h`.
 
+## Networking concepts
+
+- **Message framing over a byte stream.** TCP has no message boundaries, so every
+  string is length-prefixed and `send_all`/`receive_all` loop over partial
+  transfers.
+- **Portable binary encoding.** Every integer travels in network byte order.
+- **Application-level acknowledgement.** TCP delivery does not mean the work was
+  done: a worker sends `'K'` only after its program succeeds, and an EOF without
+  it is treated as a failure (the end-to-end argument).
+- **Connection lifetime as a lease.** A reservation lasts as long as the master's
+  TCP connection, so the operating system releases it if the master crashes.
+- **Service registry.** Workers bind to an OS-chosen ephemeral port, discover it
+  with `getsockname` and register it; the manager records the peer IP that
+  `accept` reports rather than one the worker claims.
+- **Three concurrency models.** Thread per connection (manager), an iterative
+  server (worker) and a single-threaded `select` event loop (master).
+- **Descriptor reuse.** A closed descriptor number can come back for a new
+  connection, so a `select` batch is fully processed before connecting again.
+- **Persistent connections.** One TCP connection carries many tasks, avoiding a
+  handshake per block.
+- **Robust sockets.** `MSG_NOSIGNAL`/`SIGPIPE` handling, `SO_REUSEADDR`, EINTR
+  retries and `getaddrinfo` name resolution.
+
 ## Repository layout
 
 ```
@@ -205,9 +228,39 @@ tests/          integration tests
 - Only the map phase is implemented; there is no shuffle or reduce stage.
 - Blocks are cut at fixed byte offsets, so a line can be split between two
   blocks; line-oriented programs such as `multigrep` may miss a match there.
-- IPv4 only, with no authentication or encryption.
 - A worker serves one master at a time.
 - Block file names use five digits, so up to 100,000 blocks per input file.
+
+### Known networking limitations
+
+- **Task errors look like worker crashes.** The only reply is `'K'`; any other
+  outcome closes the connection. A task that always fails (missing program or
+  input, nonzero exit status) therefore discards every worker in turn and the
+  master exits with `3`. A separate error reply, for example `'E'` plus the
+  exit status, would let the master tell a failed task from a failed worker.
+- **No timeouts.** Failures are detected only when TCP reports a closed
+  connection. A hung worker or a network partition blocks the master's
+  `select`; a blocking `connect` to a dead host stalls the master for the
+  kernel's SYN retry period; a client that connects and sends nothing blocks a
+  worker, or holds one manager thread, indefinitely.
+- **Registered addresses may be unreachable.** The manager records the IP it
+  sees on the worker's connection. A worker that registers through `localhost`,
+  NAT or another interface may be announced at an address other masters cannot
+  reach.
+- **Dead workers stay registered.** There are no health checks and the
+  supplied registry cannot remove entries, so a crashed worker is handed out
+  again after each reservation is released; the master skips it as
+  unreachable.
+- **Small writes per task.** A task is sent as several small `send` calls
+  followed by a wait for the reply, a pattern where Nagle's algorithm and
+  delayed ACKs can add latency. Not measured; one buffered `send` or
+  `TCP_NODELAY` would avoid it.
+- **No security.** IPv4 only, with no authentication or encryption. Anyone who
+  can reach a worker's port can run arbitrary programs on it, and anyone who can
+  reach the manager can register workers.
+- **Unversioned protocol.** Messages carry no version or magic number, so
+  mismatched nodes misread each other instead of rejecting the connection, and
+  the argument count is checked only for being nonnegative.
 
 ## Origin
 
@@ -216,3 +269,8 @@ course. The course supplied the worker registry (`srv_addr_arr`), the socket
 creation helpers in `common/` and the example programs in `programs/`; their
 comments and messages were translated into English. The manager, worker and master,
 the fault-tolerance logic and the test suite are my own work.
+
+## License
+
+[MIT](LICENSE), for my own code. The files supplied by the course (listed under
+[Origin](#origin)) are not mine to license and are included only for completeness.
